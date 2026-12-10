@@ -6,6 +6,8 @@ import httpx
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
 from database import get_db, row_to_user, USER_COLS, log_audit
+from matching import GENDER_CODES, PREFERENCE_CODES, is_compatible
+from product import TERMS_VERSION
 from routers.auth import get_current_user
 import ratelimit
 
@@ -45,7 +47,7 @@ async def _geocode_city(city: str) -> tuple[float, float] | None:
             response = await client.get(
                 "https://nominatim.openstreetmap.org/search",
                 params={"q": city, "format": "json", "limit": 1},
-                headers={"User-Agent": "Sakinah/1.0"},
+                headers={"User-Agent": "Vibely/1.0"},
             )
         response.raise_for_status()
         results = response.json()
@@ -96,11 +98,6 @@ def _get_feed(db, user, limit=10):
         blocked_me = [r[0] for r in db.execute("SELECT blocker_id FROM user_blocks WHERE blocked_id=?", (user.id,)).fetchall()]
         excluded = list(set(liked + skipped + blocked + blocked_me + [user.id]))
         placeholders = ",".join("?" * len(excluded))
-        user_gender = getattr(user, "gender", "")
-        interested_in = "female" if user_gender == "male" else "male" if user_gender == "female" else ""
-        gender_sql = "gender=?" if interested_in else "1=0"
-        gender_params = (interested_in,) if interested_in else ()
-
         # Optional user filters
         min_age = getattr(user, "min_age", 0) or 0
         max_age = getattr(user, "max_age", 0) or 0
@@ -120,20 +117,29 @@ def _get_feed(db, user, limit=10):
         rows = db.execute(
             f"""SELECT {_COLS} FROM users
                 WHERE id NOT IN ({placeholders})
-                AND {gender_sql} {age_sql}
+                {age_sql}
                 AND is_blocked=0 AND is_rejected=0 AND is_approved=1
                 ORDER BY CASE WHEN boosted_until > datetime('now') THEN 0 ELSE 1 END, RANDOM()
-                LIMIT ?""",
-            (*excluded, *gender_params, *age_params, limit),
+                """,
+            (*excluded, *age_params),
         ).fetchall()
         result = []
         for r in rows:
             u = row_to_user(r)
+            if not is_compatible(
+                user.gender,
+                getattr(user, "interested_in", ""),
+                u.gender,
+                getattr(u, "interested_in", ""),
+            ):
+                continue
             if max_distance and getattr(user, "lat", 0) and getattr(u, "lat", 0):
                 d = _haversine(user.lat, user.lng, u.lat, u.lng)
                 if d > max_distance:
                     continue
             result.append(u)
+            if len(result) >= limit:
+                break
         return result
     except Exception as e:
         print(f"[FEED] error: {e}")
@@ -237,14 +243,11 @@ async def view_profile(user_id: int, request: Request, db=Depends(get_db), curre
     db.commit()
     return JSONResponse({
         "id": u.id, "name": u.name, "age": u.age, "gender": u.gender,
-        "interested_in": "female" if u.gender == "male" else "male" if u.gender == "female" else "",
+        "gender_self_description": getattr(u, "gender_self_description", "") or "",
         "bio": getattr(u, "bio", ""), "city": getattr(u, "city", ""),
         "photos": json.loads(getattr(u, "photos", "[]") or "[]"),
         "interests": json.loads(getattr(u, "interests", "[]") or "[]"),
-        "marital_intent": getattr(u, "marital_intent", "serious_marriage") or "serious_marriage",
-        "deeni_level": getattr(u, "deeni_level", "") or "",
-        "sect": getattr(u, "sect", "") or "",
-        "family_values": getattr(u, "family_values", "") or "",
+        "dating_intent": getattr(u, "dating_intent", "long_term") or "long_term",
         "profile_views": getattr(u, "profile_views", 0),
         "is_verified": u.is_verified, "is_premium": u.is_premium,
     })
@@ -256,14 +259,11 @@ async def submit_web_profile(
     name: str = Form(...),
     age: int = Form(...),
     gender: str = Form(...),
-    interested_in: str = Form(...),
+    gender_self_description: str = Form(""),
+    interested_in: list[str] = Form(...),
     city: str = Form(...),
     bio: str = Form(...),
-    marital_intent: str = Form(...),
-    deeni_level: str = Form(""),
-    sect: str = Form(""),
-    family_values: str = Form(""),
-    guardian_consented: bool = Form(False),
+    dating_intent: str = Form(...),
     terms_accepted: bool = Form(...),
     photo: UploadFile | None = File(None),
     db=Depends(get_db),
@@ -275,34 +275,35 @@ async def submit_web_profile(
         return JSONResponse({"error": "rate_limited"}, status_code=429)
 
     name = name.strip()
+    gender = gender.strip()
+    gender_self_description = gender_self_description.strip()
     city = city.strip()
     bio = bio.strip()
-    deeni_level = deeni_level.strip()
-    sect = sect.strip()
-    family_values = family_values.strip()
 
     errors = {}
     if not 2 <= len(name) <= 50:
         errors["name"] = "Enter a name between 2 and 50 characters."
     if not 18 <= age <= 80:
         errors["age"] = "Age must be between 18 and 80."
-    if gender not in {"male", "female"}:
+    if gender not in GENDER_CODES:
         errors["gender"] = "Choose a valid gender."
-    expected_interest = "female" if gender == "male" else "male" if gender == "female" else ""
-    if expected_interest and interested_in != expected_interest:
-        errors["interested_in"] = "Marriage matches are limited to the opposite gender."
+    if gender == "self_describe":
+        if not 2 <= len(gender_self_description) <= 50:
+            errors["gender_self_description"] = "Describe your gender in 2–50 characters."
+    else:
+        gender_self_description = ""
+    selected_preferences = {item.strip() for item in interested_in if item.strip()}
+    if not selected_preferences or not selected_preferences.issubset(PREFERENCE_CODES):
+        errors["interested_in"] = "Choose who you would like to meet."
+    elif "everyone" in selected_preferences:
+        if selected_preferences != {"everyone"}:
+            errors["interested_in"] = "Choose Everyone by itself or select individual preferences."
     if not 2 <= len(city) <= 100:
         errors["city"] = "Enter a city and country between 2 and 100 characters."
     if not 10 <= len(bio) <= 300:
         errors["bio"] = "Bio must be between 10 and 300 characters."
-    if marital_intent not in {
-        "serious_marriage", "family_building", "mutual_consideration", "open_to_guidance"
-    }:
-        errors["marital_intent"] = "Choose a valid marriage intention."
-    if len(deeni_level) > 100 or len(sect) > 100 or len(family_values) > 200:
-        errors["values"] = "Faith and family details are too long."
-    if not guardian_consented:
-        errors["guardian_consented"] = "Your wali or family must be aware before submitting your profile."
+    if dating_intent not in {"long_term", "short_term", "new_friends", "figuring_it_out"}:
+        errors["dating_intent"] = "Choose a valid dating goal."
     if not terms_accepted:
         errors["terms_accepted"] = "Accept the terms and privacy policy to continue."
     if errors:
@@ -367,15 +368,13 @@ async def submit_web_profile(
 
     approved = 0 if current_user.is_rejected else int(bool(current_user.is_approved))
     db.execute(
-        """UPDATE users SET name=?, age=?, gender=?, interested_in=?, bio=?, city=?, lat=?, lng=?,
-           photo=?, photo_admin=?, photos=?, looking_for='serious_marriage',
-           marital_intent=?, deeni_level=?, sect=?, family_values=?, guardian_consented=?,
-           terms_accepted=1, is_approved=?, is_rejected=0 WHERE id=?""",
+        """UPDATE users SET name=?, age=?, gender=?, gender_self_description=?, interested_in=?,
+           dating_intent=?, bio=?, city=?, lat=?, lng=?, photo=?, photo_admin=?, photos=?,
+           terms_accepted=1, terms_version=?, is_approved=?, is_rejected=0 WHERE id=?""",
         (
-            name, age, gender, expected_interest, bio, city, lat, lng,
-            photo_id, saved_photo_admin_id, photos_json,
-            marital_intent, deeni_level, sect, family_values, int(guardian_consented),
-            approved, current_user.id,
+            name, age, gender, gender_self_description, json.dumps(sorted(selected_preferences)),
+            dating_intent, bio, city, lat, lng, photo_id, saved_photo_admin_id, photos_json,
+            TERMS_VERSION, approved, current_user.id,
         ),
     )
     db.commit()

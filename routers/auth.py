@@ -6,6 +6,8 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from jose import jwt
 from database import get_db, row_to_user, USER_COLS
+from matching import parse_preferences
+from product import TERMS_VERSION
 
 router = APIRouter()
 
@@ -149,25 +151,27 @@ async def current_user_profile(request: Request, db=Depends(get_db)):
             "name": user.name or "",
             "age": user.age or "",
             "gender": user.gender or "",
-            "interested_in": "female" if user.gender == "male" else "male" if user.gender == "female" else "",
+            "gender_self_description": getattr(user, "gender_self_description", "") or "",
+            "interested_in": sorted(parse_preferences(getattr(user, "interested_in", ""))),
             "city": user.city or "",
             "bio": user.bio or "",
-            "marital_intent": getattr(user, "marital_intent", "serious_marriage") or "serious_marriage",
-            "deeni_level": getattr(user, "deeni_level", "") or "",
-            "sect": getattr(user, "sect", "") or "",
-            "family_values": getattr(user, "family_values", "") or "",
-            "guardian_consented": bool(getattr(user, "guardian_consented", 0)),
+            "dating_intent": getattr(user, "dating_intent", "long_term") or "long_term",
             "has_photo": bool(getattr(user, "photo", "")),
         },
         "status": {
             "approved": bool(user.is_approved),
             "rejected": bool(user.is_rejected),
-            "terms_accepted": bool(getattr(user, "terms_accepted", 0)),
+            "terms_accepted": (
+                bool(getattr(user, "terms_accepted", 0))
+                and int(getattr(user, "terms_version", 0) or 0) >= TERMS_VERSION
+            ),
             "submitted": bool(
                 user.age
                 and user.gender
+                and parse_preferences(getattr(user, "interested_in", ""))
                 and user.city
                 and user.bio
+                and getattr(user, "dating_intent", "")
                 and getattr(user, "photo", "")
             ),
         },

@@ -11,16 +11,18 @@ from telegram.ext import (
 from strings import get as s
 from textsafe import esc
 import ratelimit
+from matching import GENDER_CODES, is_compatible, parse_preferences
+from product import APP_NAME, TERMS_VERSION
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOTS_KEY", "")
 APP_URL = os.getenv("APP_URL", "")
 
 # Conversation states
 (
-    SETUP_NAME, SETUP_AGE, SETUP_GENDER, SETUP_CITY, SETUP_BIO,
-    SETUP_MARITAL_INTENT, SETUP_DEENI_LEVEL, SETUP_SECT,
-    SETUP_FAMILY_VALUES, SETUP_GUARDIAN, SETUP_PHOTO,
-) = range(11)
+    SETUP_NAME, SETUP_AGE, SETUP_GENDER, SETUP_GENDER_CUSTOM,
+    SETUP_PREFERENCES, SETUP_CITY, SETUP_BIO, SETUP_DATING_INTENT,
+    SETUP_PHOTO,
+) = range(9)
 
 
 class PrivateCallbackQueryHandler(CallbackQueryHandler):
@@ -62,13 +64,11 @@ def build_bot() -> Application:
             SETUP_NAME:          [MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_name)],
             SETUP_AGE:           [MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_age)],
             SETUP_GENDER:        [PrivateCallbackQueryHandler(setup_gender, pattern=r"^sg:")],
+            SETUP_GENDER_CUSTOM: [MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_gender_custom)],
+            SETUP_PREFERENCES:   [PrivateCallbackQueryHandler(setup_preferences, pattern=r"^pref:")],
             SETUP_CITY:          [MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_city)],
             SETUP_BIO:           [MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_bio)],
-            SETUP_MARITAL_INTENT: [PrivateCallbackQueryHandler(setup_marital_intent, pattern=r"^mi:")],
-            SETUP_DEENI_LEVEL:   [MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_deeni_level)],
-            SETUP_SECT:          [MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_sect)],
-            SETUP_FAMILY_VALUES: [MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_family_values)],
-            SETUP_GUARDIAN:      [PrivateCallbackQueryHandler(setup_guardian, pattern=r"^guardian:")],
+            SETUP_DATING_INTENT: [PrivateCallbackQueryHandler(setup_dating_intent, pattern=r"^di:")],
             SETUP_PHOTO:         [
                 MessageHandler(filters.PHOTO & PRIV, setup_photo),
                 # Text at the photo step must NOT fall through to chat routing
@@ -251,7 +251,11 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         # web "Edit profile" button would bypass the Terms flow entirely.
         elif ref_code == "editprofile":
             _u = _get_user(tg_id)
-            if _u and getattr(_u, "terms_accepted", 0):
+            if (
+                _u
+                and getattr(_u, "terms_accepted", 0)
+                and int(getattr(_u, "terms_version", 0) or 0) >= TERMS_VERSION
+            ):
                 await _cleanup_chat(ctx, update.effective_chat.id)
                 m = await update.message.reply_text(
                     "✏️ <b>Edit Profile</b>\n\nWhat would you like to change?\n\n"
@@ -269,16 +273,21 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         lang = user.language or lang
 
     # Terms not accepted
-    if not user or not getattr(user, "terms_accepted", 0):
+    if (
+        not user
+        or not getattr(user, "terms_accepted", 0)
+        or int(getattr(user, "terms_version", 0) or 0) < TERMS_VERSION
+    ):
         text = (
-            "👋 Welcome to <b>Sakinah</b>! 🌙\n\n"
+            f"👋 Welcome to <b>{APP_NAME}</b>! 💜\n\n"
+            "Meet new people, find your vibe, and connect only when interest is mutual.\n\n"
             "<b>Before you start:</b>\n"
             f"• <a href='{APP_URL}/terms'>Terms of Service</a>\n"
             f"• <a href='{APP_URL}/privacy'>Privacy Policy</a>\n\n"
-            "✅ Tap <b>I Agree</b> to confirm you are <b>18+</b> and seeking a halal, marriage-minded connection."
+            "✅ Tap <b>I Agree</b> to confirm you are <b>18 or older</b> and agree to the updated terms."
         )
         keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ I Agree — Let's Go!", callback_data="terms:accept"),
+            InlineKeyboardButton("✅ I’m 18+ — Let’s go", callback_data="terms:accept"),
         ]])
         await _cleanup_chat(ctx, update.effective_chat.id)
         sent = await update.message.reply_text(text, parse_mode="HTML",
@@ -289,7 +298,10 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
 
     # Profile incomplete — start setup
-    if not user or not user.photo or not user.age or not user.gender:
+    if (
+        not user or not user.photo or not user.age or not user.gender
+        or not parse_preferences(getattr(user, "interested_in", ""))
+    ):
         m = await update.message.reply_text(
             "👋 Welcome back! Let's complete your profile.\n\nWhat's your <b>name</b>?",
             parse_mode="HTML"
@@ -337,17 +349,21 @@ async def cb_terms_accept(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     row = db.execute(f"SELECT {cols} FROM users WHERE telegram_id=?", (tg_id,)).fetchone()
     if not row:
         db.execute(
-            "INSERT INTO users (name, telegram_id, language, terms_accepted) VALUES (?,?,?,1)",
-            (tg_user.first_name or "User", tg_id, lang),
+            "INSERT INTO users (name, telegram_id, language, terms_accepted, terms_version) "
+            "VALUES (?,?,?,?,?)",
+            (tg_user.first_name or "User", tg_id, lang, 1, TERMS_VERSION),
         )
     else:
-        db.execute("UPDATE users SET terms_accepted=1 WHERE telegram_id=?", (tg_id,))
+        db.execute(
+            "UPDATE users SET terms_accepted=1, terms_version=? WHERE telegram_id=?",
+            (TERMS_VERSION, tg_id),
+        )
     db.commit()
     db.close()
 
     # Edit same message — set last_bot_msg so setup chain continues on this message
     await query.edit_message_text(
-        "✅ <b>Terms accepted!</b>\n\nLet's set up your profile for <b>Sakinah</b> — a halal, marriage-minded community. 🌙\n\nWhat's your <b>name</b>?",
+        f"✅ <b>Terms accepted!</b>\n\nLet’s set up your <b>{APP_NAME}</b> profile. What should we call you?",
         parse_mode="HTML"
     )
     _save_setup_data(tg_id, msg_id=query.message.message_id)
@@ -359,7 +375,7 @@ async def cb_setup_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     tg_id = str(update.effective_user.id)
     await query.edit_message_text(
-        "Let's set up your halal profile on <b>Sakinah</b>! 🌙\n\nWhat's your <b>name</b>?",
+        f"Let’s set up your profile on <b>{APP_NAME}</b>! 💜\n\nWhat should we call you?",
         parse_mode="HTML"
     )
     _save_setup_data(tg_id, msg_id=query.message.message_id)
@@ -376,15 +392,15 @@ async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_about(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _cleanup_chat(ctx, update.effective_chat.id)
     await _reply(ctx, update.effective_chat.id,
-        "ℹ️ <b>About Sakinah</b>\n\n"
-        "Sakinah is a halal matchmaking platform for Muslims seeking a serious, marriage-minded connection through Telegram and web.\n\n"
+        f"💜 <b>About {APP_NAME}</b>\n\n"
+        f"{APP_NAME} is an adults-only dating community built around mutual interest, respectful conversations, and safer connections.\n\n"
         "Features:\n"
-        "• Verified Muslim profiles\n"
-        "• Family and values aligned matching\n"
-        "• Safe, respectful communication\n"
-        "• Premium support for better visibility\n"
-        "• Marriage-focused community guidance\n\n"
-        "Use /premium to unlock Premium support. 👑"
+        "• Reviewed profiles\n"
+        "• Matching preferences that you choose\n"
+        "• Block and report controls\n"
+        "• Private conversations after a match\n"
+        "• Optional Premium features\n\n"
+        "Use /help to explore the app."
     )
 
 
@@ -500,8 +516,10 @@ async def setup_age(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d["age"] = age
     _save_setup_data(tg_id, data=d)
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Male", callback_data="sg:male"),
-         InlineKeyboardButton("Female", callback_data="sg:female")]
+        [InlineKeyboardButton("Man", callback_data="sg:man"),
+         InlineKeyboardButton("Woman", callback_data="sg:woman")],
+        [InlineKeyboardButton("Non-binary", callback_data="sg:nonbinary"),
+         InlineKeyboardButton("Another identity", callback_data="sg:self_describe")],
     ])
     await _edit_setup_msg(ctx, chat_id, tg_id, "What is your gender?", reply_markup=keyboard)
     return SETUP_GENDER
@@ -512,16 +530,104 @@ async def setup_gender(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     tg_id = str(update.effective_user.id)
     gender = query.data.split(":")[1]
-    if gender not in {"male", "female"}:
-        await query.edit_message_text("Please choose Male or Female.")
+    if gender not in GENDER_CODES:
+        await query.edit_message_text("Please choose one of the listed options.")
         return SETUP_GENDER
     s = await _get_setup_data(tg_id)
     d = s["data"]
     d["gender"] = gender
-    d["interested_in"] = "female" if gender == "male" else "male"
+    if gender == "self_describe":
+        _save_setup_data(tg_id, data=d)
+        await query.edit_message_text("How would you describe your gender? (2–50 characters)")
+        return SETUP_GENDER_CUSTOM
+    d["gender_self_description"] = ""
+    d["interested_in"] = []
     _save_setup_data(tg_id, data=d)
-    await query.edit_message_text("Which city are you in?")
-    return SETUP_CITY
+    await query.edit_message_text(
+        "Who would you like to meet? Choose any that fit, then tap Done.",
+        reply_markup=_preferences_keyboard(),
+    )
+    return SETUP_PREFERENCES
+
+
+async def setup_gender_custom(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    tg_id = str(update.effective_user.id)
+    chat_id = update.effective_chat.id
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    value = update.message.text.strip()
+    if not 2 <= len(value) <= 50:
+        await _edit_setup_msg(ctx, chat_id, tg_id, "Please use 2–50 characters to describe your gender.")
+        return SETUP_GENDER_CUSTOM
+    setup = await _get_setup_data(tg_id)
+    data = setup["data"]
+    data["gender_self_description"] = value
+    data["interested_in"] = []
+    _save_setup_data(tg_id, data=data)
+    await _edit_setup_msg(
+        ctx, chat_id, tg_id,
+        "Who would you like to meet? Choose any that fit, then tap Done.",
+        reply_markup=_preferences_keyboard(),
+    )
+    return SETUP_PREFERENCES
+
+
+def _preferences_keyboard(selected=None):
+    selected = set(selected or [])
+    options = [
+        ("man", "Men"),
+        ("woman", "Women"),
+        ("nonbinary", "Non-binary people"),
+        ("self_describe", "People with another gender"),
+    ]
+    rows = []
+    for code, label in options:
+        prefix = "✅ " if code in selected or "everyone" in selected else ""
+        rows.append([InlineKeyboardButton(prefix + label, callback_data=f"pref:{code}")])
+    everyone = "✅ " if "everyone" in selected else ""
+    rows.append([InlineKeyboardButton(f"{everyone}✨ Everyone", callback_data="pref:everyone")])
+    rows.append([InlineKeyboardButton("Done", callback_data="pref:done")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def setup_preferences(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    tg_id = str(update.effective_user.id)
+    choice = query.data.split(":", 1)[1]
+    setup = await _get_setup_data(tg_id)
+    data = setup["data"]
+    selected = set(data.get("interested_in", []))
+
+    if choice == "done":
+        if not selected:
+            await query.answer("Choose at least one option.", show_alert=True)
+            return SETUP_PREFERENCES
+        await query.answer()
+        await query.edit_message_text("Which city are you in?")
+        return SETUP_CITY
+
+    if choice != "everyone" and choice not in GENDER_CODES:
+        await query.answer("Please choose a listed option.", show_alert=True)
+        return SETUP_PREFERENCES
+
+    await query.answer()
+    if choice == "everyone":
+        selected = set() if selected == {"everyone"} else {"everyone"}
+    elif choice in GENDER_CODES:
+        selected.discard("everyone")
+        if choice in selected:
+            selected.remove(choice)
+        else:
+            selected.add(choice)
+    data["interested_in"] = sorted(selected)
+    _save_setup_data(tg_id, data=data)
+    await query.edit_message_text(
+        "Who would you like to meet? Choose any that fit, then tap Done.",
+        reply_markup=_preferences_keyboard(selected),
+    )
+    return SETUP_PREFERENCES
 
 
 async def setup_city(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -541,8 +647,8 @@ async def setup_city(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _save_setup_data(tg_id, data=d)
     await _edit_setup_msg(
         ctx, chat_id, tg_id,
-        "Write a short <b>introduction</b> (min 10 chars):\n\n"
-        "<i>Example: I value faith, family and a peaceful home.</i>",
+        "Write a short <b>intro</b> (10–300 characters).\n\n"
+        "<i>Share a few things you enjoy or what a great connection feels like to you.</i>",
         parse_mode="HTML"
     )
     return SETUP_BIO
@@ -564,131 +670,38 @@ async def setup_bio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     d["bio"] = bio
     _save_setup_data(tg_id, data=d)
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Serious marriage", callback_data="mi:serious_marriage")],
-        [InlineKeyboardButton("Building a family", callback_data="mi:family_building")],
-        [InlineKeyboardButton("Getting to know with marriage in mind", callback_data="mi:mutual_consideration")],
-        [InlineKeyboardButton("Open to guidance", callback_data="mi:open_to_guidance")],
+        [InlineKeyboardButton("Long-term relationship", callback_data="di:long_term")],
+        [InlineKeyboardButton("Something casual", callback_data="di:short_term")],
+        [InlineKeyboardButton("New friends", callback_data="di:new_friends")],
+        [InlineKeyboardButton("Still figuring it out", callback_data="di:figuring_it_out")],
     ])
     await _edit_setup_msg(
         ctx, chat_id, tg_id,
-        "What is your <b>marriage intention</b>?",
+        "What kind of connection are you looking for?",
         parse_mode="HTML",
         reply_markup=keyboard,
     )
-    return SETUP_MARITAL_INTENT
+    return SETUP_DATING_INTENT
 
 
-async def setup_marital_intent(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def setup_dating_intent(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     intent = query.data.split(":", 1)[1]
     allowed = {
-        "serious_marriage", "family_building",
-        "mutual_consideration", "open_to_guidance",
+        "long_term", "short_term", "new_friends", "figuring_it_out",
     }
     if intent not in allowed:
-        await query.edit_message_text("Please choose a valid marriage intention.")
-        return SETUP_MARITAL_INTENT
+        await query.edit_message_text("Please choose one of the listed options.")
+        return SETUP_DATING_INTENT
     tg_id = str(update.effective_user.id)
     s = await _get_setup_data(tg_id)
     d = s["data"]
-    d["marital_intent"] = intent
+    d["dating_intent"] = intent
     _save_setup_data(tg_id, data=d)
     await _edit_setup_msg(
         ctx, update.effective_chat.id, tg_id,
-        "How would you describe your <b>religious practice</b>? (Optional; send - to skip.)",
-        parse_mode="HTML",
-    )
-    return SETUP_DEENI_LEVEL
-
-
-async def setup_deeni_level(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    try:
-        await update.message.delete()
-    except Exception:
-        pass
-    value = update.message.text.strip()
-    s = await _get_setup_data(tg_id)
-    d = s["data"]
-    d["deeni_level"] = "" if value == "-" else value[:100]
-    _save_setup_data(tg_id, data=d)
-    await _edit_setup_msg(
-        ctx, update.effective_chat.id, tg_id,
-        "Is there a <b>school of thought</b> you would like to share? (Optional; send - to skip.)",
-        parse_mode="HTML",
-    )
-    return SETUP_SECT
-
-
-async def setup_sect(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    try:
-        await update.message.delete()
-    except Exception:
-        pass
-    value = update.message.text.strip()
-    s = await _get_setup_data(tg_id)
-    d = s["data"]
-    d["sect"] = "" if value == "-" else value[:100]
-    _save_setup_data(tg_id, data=d)
-    await _edit_setup_msg(
-        ctx, update.effective_chat.id, tg_id,
-        "What <b>family values</b> are important to you? (Optional; send - to skip.)",
-        parse_mode="HTML",
-    )
-    return SETUP_FAMILY_VALUES
-
-
-async def setup_family_values(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    tg_id = str(update.effective_user.id)
-    try:
-        await update.message.delete()
-    except Exception:
-        pass
-    value = update.message.text.strip()
-    s = await _get_setup_data(tg_id)
-    d = s["data"]
-    d["family_values"] = "" if value == "-" else value[:200]
-    _save_setup_data(tg_id, data=d)
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Yes, they are aware", callback_data="guardian:yes")],
-        [InlineKeyboardButton("Not yet", callback_data="guardian:no")],
-    ])
-    await _edit_setup_msg(
-        ctx, update.effective_chat.id, tg_id,
-        "Is your <b>wali or family</b> aware of your intention to seek marriage?",
-        parse_mode="HTML",
-        reply_markup=keyboard,
-    )
-    return SETUP_GUARDIAN
-
-
-async def setup_guardian(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    answer = query.data.split(":", 1)[1]
-    if answer not in {"yes", "no"}:
-        await query.edit_message_text("Please choose one of the options.")
-        return SETUP_GUARDIAN
-    tg_id = str(update.effective_user.id)
-    s = await _get_setup_data(tg_id)
-    d = s["data"]
-    d["guardian_consented"] = int(answer == "yes")
-    _save_setup_data(tg_id, data=d)
-    if answer == "no":
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Yes, they are aware", callback_data="guardian:yes")],
-            [InlineKeyboardButton("Not yet", callback_data="guardian:no")],
-        ])
-        await query.edit_message_text(
-            "Please speak with your wali or family first. Once they are aware, choose Yes to continue.",
-            reply_markup=keyboard,
-        )
-        return SETUP_GUARDIAN
-    await _edit_setup_msg(
-        ctx, update.effective_chat.id, tg_id,
-        "Almost done! Send a suitable <b>profile photo</b> to finish your profile.",
+        "Almost done! Send a profile photo to finish setting up your profile.",
         parse_mode="HTML",
     )
     return SETUP_PHOTO
@@ -737,16 +750,13 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     name = d.get("name", update.effective_user.first_name or "User")
     age = d.get("age")
     gender = d.get("gender")
-    interested_in = "female" if gender == "male" else "male"
+    gender_self_description = d.get("gender_self_description", "")
+    interested_in = d.get("interested_in", [])
     city = d.get("city", "")
     bio = d.get("bio", "")
-    marital_intent = d.get("marital_intent", "serious_marriage")
-    deeni_level = d.get("deeni_level", "")
-    sect = d.get("sect", "")
-    family_values = d.get("family_values", "")
-    guardian_consented = int(bool(d.get("guardian_consented", 0)))
+    dating_intent = d.get("dating_intent", "long_term")
 
-    if not age or not gender:
+    if not age or gender not in GENDER_CODES or not parse_preferences(interested_in):
         sent = await ctx.bot.send_message(chat_id, "Something went wrong. Please use /start to begin again.")
         await _track_bot_message(ctx, sent.message_id)
         return ConversationHandler.END
@@ -758,7 +768,7 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             resp = await client.get(
                 "https://nominatim.openstreetmap.org/search",
                 params={"q": city, "format": "json", "limit": 1},
-                headers={"User-Agent": "YourMeet/1.0"},
+                headers={"User-Agent": f"{APP_NAME}/1.0"},
             )
             if resp.status_code == 200:
                 dd = resp.json()
@@ -784,36 +794,35 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if existing:
         if edit_mode and not resubmit:
             db.execute(
-                """UPDATE users SET name=?, age=?, gender=?, interested_in=?, bio=?, city=?,
-                   lat=?, lng=?, photo=?, photo_admin=?, photos=?,
-                   looking_for='serious_marriage', marital_intent=?, deeni_level=?, sect=?,
-                   family_values=?, guardian_consented=?, terms_accepted=1 WHERE id=?""",
-                (name, age, gender, interested_in, bio, city,
-                 lat, lng, file_id, admin_file_id, photos_json, marital_intent,
-                 deeni_level, sect, family_values, guardian_consented, existing.id),
+                """UPDATE users SET name=?, age=?, gender=?, gender_self_description=?,
+                   interested_in=?, dating_intent=?, bio=?, city=?, lat=?, lng=?,
+                   photo=?, photo_admin=?, photos=?, terms_accepted=1, terms_version=?
+                   WHERE id=?""",
+                (name, age, gender, gender_self_description, json.dumps(interested_in),
+                 dating_intent, bio, city, lat, lng, file_id, admin_file_id,
+                 photos_json, TERMS_VERSION, existing.id),
             )
         else:
             db.execute(
-                """UPDATE users SET name=?, age=?, gender=?, interested_in=?, bio=?, city=?,
-                   lat=?, lng=?, photo=?, photo_admin=?, photos=?,
-                   looking_for='serious_marriage', marital_intent=?, deeni_level=?, sect=?,
-                   family_values=?, guardian_consented=?, is_approved=0, is_rejected=0,
-                   terms_accepted=1 WHERE id=?""",
-                (name, age, gender, interested_in, bio, city,
-                 lat, lng, file_id, admin_file_id, photos_json, marital_intent,
-                 deeni_level, sect, family_values, guardian_consented, existing.id),
+                """UPDATE users SET name=?, age=?, gender=?, gender_self_description=?,
+                   interested_in=?, dating_intent=?, bio=?, city=?, lat=?, lng=?,
+                   photo=?, photo_admin=?, photos=?, is_approved=0, is_rejected=0,
+                   terms_accepted=1, terms_version=? WHERE id=?""",
+                (name, age, gender, gender_self_description, json.dumps(interested_in),
+                 dating_intent, bio, city, lat, lng, file_id, admin_file_id,
+                 photos_json, TERMS_VERSION, existing.id),
             )
         user_id = existing.id
     else:
         db.execute(
             """INSERT INTO users
-               (name, age, gender, interested_in, bio, city, lat, lng,
-                photo, photo_admin, photos, telegram_id, looking_for, marital_intent,
-                deeni_level, sect, family_values, guardian_consented, is_approved, terms_accepted)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'serious_marriage',?,?,?,?,?,0,1)""",
-            (name, age, gender, interested_in, bio, city,
-             lat, lng, file_id, admin_file_id, photos_json, tg_id, marital_intent,
-             deeni_level, sect, family_values, guardian_consented),
+               (name, age, gender, gender_self_description, interested_in, dating_intent,
+                bio, city, lat, lng, photo, photo_admin, photos, telegram_id,
+                terms_accepted, terms_version)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)""",
+            (name, age, gender, gender_self_description, json.dumps(interested_in),
+             dating_intent, bio, city, lat, lng, file_id, admin_file_id,
+             photos_json, tg_id, TERMS_VERSION),
         )
         row = db.execute("SELECT id FROM users WHERE telegram_id=?", (tg_id,)).fetchone()
         user_id = row[0]
@@ -852,8 +861,7 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         sent = await ctx.bot.send_message(
             chat_id,
             "<b>Profile submitted!</b>\n\n"
-            "Our team will review your halal profile within a few hours.\n"
-            "You will be notified once approved for the Sakinah community.\n\n"
+            "Our team will review your profile. We’ll let you know when it’s ready to meet people.\n\n"
             "Use /help to see all commands.",
             parse_mode="HTML",
             reply_markup=_main_keyboard(),
@@ -926,11 +934,6 @@ async def _send_next_profile(message, user, ctx=None):
     excluded = list(set(liked + skipped + blocked + blocked_me + [user.id]))
     placeholders = ",".join("?" * len(excluded))
 
-    user_gender = getattr(user, "gender", "")
-    interested_in = "female" if user_gender == "male" else "male" if user_gender == "female" else ""
-    gender_sql = "gender=?" if interested_in else "1=0"
-    gender_params = (interested_in,) if interested_in else ()
-
     min_age = getattr(user, "min_age", 0) or 0
     max_age = getattr(user, "max_age", 0) or 0
     max_distance = getattr(user, "max_distance", 0) or 0
@@ -946,22 +949,18 @@ async def _send_next_profile(message, user, ctx=None):
         age_sql = "AND age <= ?"
         age_params = (max_age,)
 
-    # When a distance filter is set, candidates are rejected in Python —
-    # a LIMIT 10 page can die entirely to far-away profiles, so widen it.
-    fetch_limit = 50 if max_distance else 10
     # Reciprocity tiering: boosted > already-likes-you > everyone else.
     # People who liked you surfacing first directly raises match rate.
     rows = db.execute(
         f"""SELECT {cols} FROM users
             WHERE id NOT IN ({placeholders})
-            AND {gender_sql} {age_sql}
+            {age_sql}
             AND is_blocked=0 AND is_rejected=0 AND is_approved=1
             ORDER BY CASE
                 WHEN boosted_until > datetime('now') THEN 0
                 WHEN id IN (SELECT from_user FROM likes WHERE to_user=?) THEN 1
-                ELSE 2 END, RANDOM()
-            LIMIT ?""",
-        (*excluded, *gender_params, *age_params, user.id, fetch_limit),
+                ELSE 2 END, RANDOM()""",
+        (*excluded, *age_params, user.id),
     ).fetchall()
     liked_me = {r[0] for r in db.execute(
         "SELECT from_user FROM likes WHERE to_user=?", (user.id,)
@@ -972,6 +971,13 @@ async def _send_next_profile(message, user, ctx=None):
     profile = None
     for r in rows:
         candidate = row_to_user(r)
+        if not is_compatible(
+            user.gender,
+            getattr(user, "interested_in", ""),
+            candidate.gender,
+            getattr(candidate, "interested_in", ""),
+        ):
+            continue
         if max_distance and getattr(user, "lat", 0) and getattr(candidate, "lat", 0):
             lat1, lng1 = user.lat, user.lng
             lat2, lng2 = candidate.lat, candidate.lng
@@ -1017,22 +1023,14 @@ async def _send_next_profile(message, user, ctx=None):
         f"<b>{esc(profile.name)}, {profile.age}</b> 📍 {esc((profile.city or '')[:60]) or '-'}\n\n"
         f"{esc((profile.bio or '')[:220])}\n"
     )
-    marital_intent = getattr(profile, "marital_intent", "serious_marriage") or "serious_marriage"
+    dating_intent = getattr(profile, "dating_intent", "long_term") or "long_term"
     intent_label = {
-        "serious_marriage": "Serious marriage",
-        "family_building": "Building a family",
-        "mutual_consideration": "Getting to know with marriage in mind",
-        "open_to_guidance": "Open to guidance",
-    }.get(marital_intent, "Serious marriage")
-    caption += f"\n🎯 Marriage intention: {intent_label}"
-    for label, field, max_length in (
-        ("Religious practice", "deeni_level", 60),
-        ("School of thought", "sect", 50),
-        ("Family values", "family_values", 120),
-    ):
-        value = (getattr(profile, field, "") or "").strip()[:max_length]
-        if value:
-            caption += f"\n{label}: {esc(value)}"
+        "long_term": "Long-term",
+        "short_term": "Something casual",
+        "new_friends": "New friends",
+        "figuring_it_out": "Still figuring it out",
+    }.get(dating_intent, "Long-term")
+    caption += f"\n✨ Looking for: {intent_label}"
     if interests:
         caption += f"\n🏷 {' · '.join(esc(str(i)[:30]) for i in interests[:3])}"
     if profile.is_verified:
@@ -1469,27 +1467,26 @@ async def cmd_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     premium = "✅" if user.is_premium else "❌"
     status = "Approved ✅" if user.is_approved else ("Rejected ❌" if user.is_rejected else "Pending ⏳")
-    marital_intent = getattr(user, "marital_intent", "serious_marriage") or "serious_marriage"
+    dating_intent = getattr(user, "dating_intent", "long_term") or "long_term"
     intent_label = {
-        "serious_marriage": "Serious marriage",
-        "family_building": "Building a family",
-        "mutual_consideration": "Getting to know with marriage in mind",
-        "open_to_guidance": "Open to guidance",
-    }.get(marital_intent, "Serious marriage")
+        "long_term": "Long-term",
+        "short_term": "Something casual",
+        "new_friends": "New friends",
+        "figuring_it_out": "Still figuring it out",
+    }.get(dating_intent, "Long-term")
+    gender_labels = {
+        "male": "Man",
+        "man": "Man",
+        "female": "Woman",
+        "woman": "Woman",
+        "nonbinary": "Non-binary",
+        "self_describe": getattr(user, "gender_self_description", "") or "Another identity",
+    }
+    gender_label = gender_labels.get(user.gender, user.gender or "-")
     text = s(lang, "your_profile", name=esc(user.name), age=user.age,
-             gender=user.gender or "-", city=esc(user.city) or "-",
+             gender=esc(gender_label), city=esc(user.city) or "-",
              looking_for=intent_label,
              premium=premium, status=status)
-    for label, field in (
-        ("Religious practice", "deeni_level"),
-        ("School of thought", "sect"),
-        ("Family values", "family_values"),
-    ):
-        value = (getattr(user, field, "") or "").strip()
-        if value:
-            text += f"\n{label}: {esc(value)}"
-    if getattr(user, "guardian_consented", 0):
-        text += "\nWali/family aware: Yes"
     if user.is_premium and getattr(user, "premium_until", ""):
         text += f"\n\n📅 Premium valid till: {esc(user.premium_until[:10])}"
     await _cleanup_chat(ctx, update.effective_chat.id)
@@ -1647,7 +1644,7 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         pass
     await _cleanup_chat(ctx, update.effective_chat.id)
     sent = await update.message.reply_text(
-        "📖 <b>Sakinah Commands</b>\n\n"
+        f"📖 <b>{APP_NAME} Commands</b>\n\n"
         "/profile — View your profile\n"
         "/matches — Your meaningful connections\n"
         "/premium — Community support and visibility\n\n"

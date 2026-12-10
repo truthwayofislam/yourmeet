@@ -287,6 +287,7 @@ def init_db():
             name TEXT NOT NULL,
             age INTEGER,
             gender TEXT,
+            gender_self_description TEXT DEFAULT '',
             interested_in TEXT DEFAULT '',
             bio TEXT DEFAULT '',
             city TEXT DEFAULT '',
@@ -314,10 +315,12 @@ def init_db():
             terms_accepted INTEGER DEFAULT 0,
             looking_for TEXT DEFAULT '',
             marital_intent TEXT DEFAULT 'serious_marriage',
+            dating_intent TEXT DEFAULT 'long_term',
             deeni_level TEXT DEFAULT '',
             sect TEXT DEFAULT '',
             family_values TEXT DEFAULT '',
             guardian_consented INTEGER DEFAULT 0,
+            terms_version INTEGER DEFAULT 0,
             created_at TEXT DEFAULT (datetime('now'))
         )""",
         """CREATE TABLE IF NOT EXISTS likes (
@@ -495,11 +498,14 @@ def init_db():
         "ALTER TABLE users ADD COLUMN max_distance INTEGER DEFAULT 0",
         "ALTER TABLE users ADD COLUMN profile_views INTEGER DEFAULT 0",
         "ALTER TABLE users ADD COLUMN looking_for TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN gender_self_description TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN marital_intent TEXT DEFAULT 'serious_marriage'",
+        "ALTER TABLE users ADD COLUMN dating_intent TEXT DEFAULT 'long_term'",
         "ALTER TABLE users ADD COLUMN deeni_level TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN sect TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN family_values TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN guardian_consented INTEGER DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN terms_version INTEGER DEFAULT 0",
         "ALTER TABLE chat_sessions ADD COLUMN missed_notified INTEGER DEFAULT 0",
         "ALTER TABLE vibe_answers ADD COLUMN date TEXT DEFAULT ''",
         # Premium-offer memory: how many days the admin gifted this user —
@@ -517,24 +523,23 @@ def init_db():
     try:
         conn.execute(
             """UPDATE users
-               SET interested_in=CASE WHEN gender='male' THEN 'female' ELSE 'male' END,
-                   looking_for='serious_marriage'
-               WHERE gender IN ('male','female')
-                 AND (interested_in IS NULL
-                      OR interested_in != CASE WHEN gender='male' THEN 'female' ELSE 'male' END
-                      OR looking_for IS NULL
-                      OR looking_for != 'serious_marriage')"""
+               SET gender=CASE gender
+                   WHEN 'male' THEN 'man'
+                   WHEN 'female' THEN 'woman'
+                   ELSE gender END
+               WHERE gender IN ('male','female')"""
         )
         conn.execute(
             """UPDATE users
-               SET interested_in='', looking_for='serious_marriage'
-               WHERE (gender NOT IN ('male','female') OR gender IS NULL)
-                 AND (interested_in IS NULL OR interested_in!=''
-                      OR looking_for IS NULL OR looking_for!='serious_marriage')"""
+               SET interested_in=CASE interested_in
+                   WHEN 'male' THEN '["man"]'
+                   WHEN 'female' THEN '["woman"]'
+                   ELSE interested_in END
+               WHERE interested_in IN ('male','female')"""
         )
         conn.commit()
     except Exception as e:
-        print(f"[DB] marriage-profile migration failed: {e}")
+        print(f"[DB] dating-profile migration failed: {e}")
 
     # Backfill: old vibe answer rows had no date — stamp them from created_at
     # so same-day comparisons work after the date column is introduced.
@@ -550,7 +555,7 @@ def init_db():
 # ── Row helpers ──────────────────────────────────────────────────────────────
 
 USER_COLS = [
-    "id", "name", "age", "gender", "interested_in",
+    "id", "name", "age", "gender", "gender_self_description", "interested_in",
     "bio", "city", "lat", "lng", "photo", "photos", "interests",
     "social_handle", "telegram_id", "language", "is_premium",
     "premium_until", "is_approved", "is_verified", "is_rejected",
@@ -558,7 +563,8 @@ USER_COLS = [
     "super_likes_left", "boosted_until", "referral_count", "created_at",
     "mystery_until", "terms_accepted", "setup_msg_id", "setup_data",
     "min_age", "max_age", "max_distance", "profile_views", "looking_for",
-    "marital_intent", "deeni_level", "sect", "family_values", "guardian_consented",
+    "marital_intent", "dating_intent", "deeni_level", "sect", "family_values", "guardian_consented",
+    "terms_version",
     "photo_admin",
     ]
 USER_SELECT = ", ".join(USER_COLS)

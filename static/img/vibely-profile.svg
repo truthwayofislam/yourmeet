@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 720" role="img" aria-labelledby="title">
+  <title id="title">Illustrated Vibely profile portrait</title>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#f8a5d6" />
+      <stop offset=".52" stop-color="#b07cff" />
+      <stop offset="1" stop-color="#6574f7" />
+    </linearGradient>
+    <linearGradient id="shirt" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#ff78b9" />
+      <stop offset="1" stop-color="#8856ef" />
+    </linearGradient>
+  </defs>
+  <rect width="640" height="720" fill="url(#background)" />
+  <circle cx="505" cy="135" r="115" fill="#ffd7f2" opacity=".42" />
+  <circle cx="118" cy="270" r="76" fill="#fff" opacity=".16" />
+  <path d="M92 720c15-155 102-235 228-235s213 80 228 235H92Z" fill="url(#shirt)" />
+  <path d="M204 292c0-106 49-174 128-174s128 68 128 174v93c0 104-55 170-128 170s-128-66-128-170v-93Z" fill="#6d3e51" />
+  <path d="M235 310c0-89 38-139 97-139s97 50 97 139v83c0 93-42 151-97 151s-97-58-97-151v-83Z" fill="#e7a987" />
+  <path d="M219 321c-15-107 22-192 112-207 87-15 148 48 145 156-37-15-65-43-86-78-38 48-97 75-171 80v49Z" fill="#30233e" />
+  <path d="M237 322c18-4 36-9 53-16" fill="none" stroke="#30233e" stroke-linecap="round" stroke-width="12" />
+  <path d="M361 306c16 8 34 12 53 13" fill="none" stroke="#30233e" stroke-linecap="round" stroke-width="12" />
+  <path d="M272 358h2m120 0h2" fill="none" stroke="#30233e" stroke-linecap="round" stroke-width="10" />
+  <path d="M319 414c15 12 33 12 48 0" fill="none" stroke="#a74967" stroke-linecap="round" stroke-width="7" />
+  <path d="m108 104 11 31 31 11-31 11-11 31-11-31-31-11 31-11 11-31Z" fill="#fff" opacity=".9" />
+</svg>

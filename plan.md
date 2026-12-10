@@ -1,7 +1,7 @@
-# Sakinah — Complete Plan (Updated)
+# Vibely — Product Plan (Updated)
 
 ## Overview
-Marriage-focused Muslim matchmaking platform with multilingual support, Telegram onboarding, and a shared web profile.
+Inclusive dating community for adults 18 and over, with mutual preference matching, profile review, Telegram onboarding, and a shared web profile.
 
 ---
 

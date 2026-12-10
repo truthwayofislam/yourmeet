@@ -14,6 +14,8 @@ from fastapi.responses import JSONResponse, Response, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from matching import parse_preferences
+from product import APP_NAME
 
 load_dotenv()
 
@@ -212,7 +214,7 @@ async def _expire_premium():
 # hands outsiders a complete map of every endpoint (mini app era is over, no
 # one needs the schema).
 app = FastAPI(
-    title="Sakinah",
+    title=APP_NAME,
     lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
@@ -249,17 +251,21 @@ async def export_data(request: Request, db=Depends(get_db)):
     u = auth.row_to_user(row)
     profile = {
         "id": u.id, "name": u.name, "age": u.age, "gender": u.gender,
-        "interested_in": "female" if u.gender == "male" else "male" if u.gender == "female" else "",
+        "gender_self_description": getattr(u, "gender_self_description", "") or "",
+        "interested_in": sorted(parse_preferences(getattr(u, "interested_in", ""))),
         "bio": getattr(u, "bio", ""), "city": getattr(u, "city", ""),
         "photos": json.loads(getattr(u, "photos", "[]") or "[]"),
         "interests": json.loads(getattr(u, "interests", "[]") or "[]"),
         "social_handle": getattr(u, "social_handle", "") or "",
         "language": getattr(u, "language", "en"),
-        "marital_intent": getattr(u, "marital_intent", "serious_marriage") or "serious_marriage",
-        "deeni_level": getattr(u, "deeni_level", "") or "",
-        "sect": getattr(u, "sect", "") or "",
-        "family_values": getattr(u, "family_values", "") or "",
-        "guardian_consented": bool(getattr(u, "guardian_consented", 0)),
+        "dating_intent": getattr(u, "dating_intent", "long_term") or "long_term",
+        "legacy_profile_data": {
+            "marital_intent": getattr(u, "marital_intent", "") or "",
+            "deeni_level": getattr(u, "deeni_level", "") or "",
+            "sect": getattr(u, "sect", "") or "",
+            "family_values": getattr(u, "family_values", "") or "",
+            "guardian_consented": bool(getattr(u, "guardian_consented", 0)),
+        },
         "is_verified": u.is_verified, "is_premium": u.is_premium,
         "profile_views": getattr(u, "profile_views", 0),
         "created_at": getattr(u, "created_at", ""),
@@ -402,9 +408,9 @@ _PROFILE_PAGE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>__NAME__ — Sakinah</title>
-<meta property="og:title" content="__NAME__ on Sakinah">
-<meta name="theme-color" content="#1b6d5a">
+<title>__NAME__ — Vibely</title>
+<meta property="og:title" content="__NAME__ on Vibely">
+<meta name="theme-color" content="#a747ff">
 <link rel="icon" href="/favicon.ico">
 <style>
 /* Reset + base */
@@ -622,7 +628,7 @@ __BIO__
 __TAGS__
 __BUTTON__
 </div>
-<div class="ft">Sakinah — serious Muslim matchmaking</div>
+<div class="ft">Vibely — meet your people, at your pace.</div>
 </div></body></html>"""
 
 
@@ -673,35 +679,26 @@ async def profile_page(target_id: int, v: int = 0, e: int = 0, t: str = ""):
     except ValueError:
         pass
 
-    marital_intent = getattr(u, "marital_intent", "serious_marriage") or "serious_marriage"
+    dating_intent = getattr(u, "dating_intent", "long_term") or "long_term"
     intent_map = {
-        "serious_marriage": "Serious marriage",
-        "family_building": "Family building",
-        "mutual_consideration": "Mutual consideration",
-        "open_to_guidance": "Open to guidance",
+        "long_term": "Long-term",
+        "short_term": "Something casual",
+        "new_friends": "New friends",
+        "figuring_it_out": "Still figuring it out",
     }
-    deeni_level = getattr(u, "deeni_level", "") or ""
-    sect = getattr(u, "sect", "") or ""
-    family_values = getattr(u, "family_values", "") or ""
 
     meta_parts = []
     if getattr(u, "city", ""):
         meta_parts.append(f"City: {esc(u.city)}")
     if u.gender:
         gender_label = (
-            "Male" if u.gender == "male"
-            else "Female" if u.gender == "female"
-            else esc(u.gender)
+            "Man" if u.gender in {"male", "man"}
+            else "Woman" if u.gender in {"female", "woman"}
+            else "Non-binary" if u.gender == "nonbinary"
+            else esc(getattr(u, "gender_self_description", "") or "Another gender")
         )
         meta_parts.append(f"Gender: {gender_label}")
-    if marital_intent:
-        meta_parts.append(intent_map.get(marital_intent, "Serious marriage"))
-    if deeni_level:
-        meta_parts.append(f"Deen: {esc(deeni_level)}")
-    if sect:
-        meta_parts.append(f"Sect: {esc(sect)}")
-    if family_values:
-        meta_parts.append(f"Family values: {esc(family_values)}")
+    meta_parts.append(f"Looking for: {intent_map.get(dating_intent, 'Long-term')}")
 
     try:
         interests = json.loads(getattr(u, "interests", "[]") or "[]")[:8]
@@ -737,10 +734,10 @@ async def profile_page(target_id: int, v: int = 0, e: int = 0, t: str = ""):
 
 _FAVICON = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-    '<rect x="1" y="1" width="62" height="62" rx="18" fill="#141b22"/>'
-    '<path d="M17 48V29a15 15 0 0 1 30 0v19" fill="none" stroke="#d4ae7f" stroke-linecap="round" stroke-width="3"/>'
-    '<path d="M23 48V30a9 9 0 0 1 18 0v18" fill="none" stroke="#f1dfc7" stroke-linecap="round" stroke-width="2.5"/>'
-    '<path d="M28 48V32a4 4 0 0 1 8 0v16" fill="none" stroke="#d4ae7f" stroke-linecap="round" stroke-width="2.5"/>'
+    '<defs><linearGradient id="g" x1="0" x2="1" y1="0" y2="1">'
+    '<stop stop-color="#ff5fac"/><stop offset="1" stop-color="#9d62ff"/></linearGradient></defs>'
+    '<rect x="1" y="1" width="62" height="62" rx="18" fill="#17112b"/>'
+    '<path d="M32 50S12 38 12 25a10 10 0 0 1 19-4 10 10 0 0 1 21 4c0 13-20 25-20 25Z" fill="url(#g)"/>'
     '</svg>'
 )
 

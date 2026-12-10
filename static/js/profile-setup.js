@@ -8,10 +8,12 @@
   const accountStatus = document.getElementById("account-status");
   const result = document.getElementById("submission-result");
   const steps = Array.from(document.querySelectorAll(".form-step"));
-  const stepTitles = ["About you", "Faith and family", "Your introduction"];
+  const stepTitles = ["About you", "Your vibe", "Your intro"];
   const genderInput = form.elements.gender;
-  const interestedInInput = form.elements.interested_in;
-  const matchPreference = document.getElementById("match-preference");
+  const genderSelfDescriptionField = document.getElementById("gender-self-description-field");
+  const genderSelfDescriptionInput = form.elements.gender_self_description;
+  const preferenceInputs = Array.from(form.querySelectorAll('input[name="interested_in"]'));
+  const everyoneInput = preferenceInputs.find((input) => input.value === "everyone");
   const photoInput = form.elements.photo;
   const submitButton = document.getElementById("submit-profile");
   let stepIndex = 0;
@@ -33,17 +35,29 @@
     }
   }
 
-  function updateMatchPreference() {
-    if (genderInput.value === "male") {
-      interestedInInput.value = "female";
-      matchPreference.textContent = "You will be shown profiles of women seeking marriage.";
-    } else if (genderInput.value === "female") {
-      interestedInInput.value = "male";
-      matchPreference.textContent = "You will be shown profiles of men seeking marriage.";
-    } else {
-      interestedInInput.value = "";
-      matchPreference.textContent = "Choose your gender to see how matches are selected.";
+  function updateGenderFields() {
+    const needsDescription = genderInput.value === "self_describe";
+    genderSelfDescriptionField.hidden = !needsDescription;
+    genderSelfDescriptionInput.required = needsDescription;
+  }
+
+  function setPreferences(values) {
+    const selected = new Set(Array.isArray(values) ? values : []);
+    const allSelected = ["man", "woman", "nonbinary", "self_describe"]
+      .every((value) => selected.has(value));
+    if (selected.has("everyone") || allSelected) {
+      preferenceInputs.forEach((input) => {
+        input.checked = input.value === "everyone";
+      });
+      return;
     }
+    preferenceInputs.forEach((input) => {
+      input.checked = selected.has(input.value);
+    });
+  }
+
+  function selectedPreferences() {
+    return preferenceInputs.filter((input) => input.checked).map((input) => input.value);
   }
 
   function applyAccount(account) {
@@ -52,14 +66,12 @@
     setField("name", profile.name);
     setField("age", profile.age);
     setField("gender", profile.gender);
+    setField("gender_self_description", profile.gender_self_description);
     setField("city", profile.city);
     setField("bio", profile.bio);
-    setField("marital_intent", profile.marital_intent);
-    setField("deeni_level", profile.deeni_level);
-    setField("sect", profile.sect);
-    setField("family_values", profile.family_values);
-    form.elements.guardian_consented.checked = profile.guardian_consented;
-    updateMatchPreference();
+    setField("dating_intent", profile.dating_intent);
+    setPreferences(profile.interested_in);
+    updateGenderFields();
     form.elements.terms_accepted.checked = status.terms_accepted;
     hasPhoto = profile.has_photo;
     photoInput.required = !hasPhoto;
@@ -88,7 +100,7 @@
       return false;
     }
     if (!response.ok) {
-      throw new Error("We could not load your Sakinah account. Please try again.");
+      throw new Error("We could not load your Vibely account. Please try again.");
     }
     applyAccount(await response.json());
     return true;
@@ -106,7 +118,7 @@
       if (!response.ok) {
         const body = await response.json();
         const messages = {
-          account_unavailable: "This account cannot sign in. Please contact Sakinah support.",
+          account_unavailable: "This account cannot sign in. Please contact Vibely support.",
           telegram_login_unavailable: "Telegram sign-in is not configured on this site yet.",
           invalid_telegram_auth: "Telegram could not verify your sign-in. Please sign in again.",
         };
@@ -136,6 +148,13 @@
 
   document.querySelectorAll("[data-next]").forEach((button) => {
     button.addEventListener("click", () => {
+      if (stepIndex === 1 && selectedPreferences().length === 0) {
+        const firstPreference = preferenceInputs[0];
+        firstPreference.setCustomValidity("Choose at least one type of person to meet.");
+        firstPreference.reportValidity();
+        firstPreference.setCustomValidity("");
+        return;
+      }
       const visibleInputs = Array.from(steps[stepIndex].querySelectorAll("input, select, textarea"));
       if (!visibleInputs.every((input) => input.reportValidity())) {
         return;
@@ -147,7 +166,18 @@
   document.querySelectorAll("[data-back]").forEach((button) => {
     button.addEventListener("click", () => showStep(Math.max(stepIndex - 1, 0)));
   });
-  genderInput.addEventListener("change", updateMatchPreference);
+  genderInput.addEventListener("change", updateGenderFields);
+  preferenceInputs.forEach((input) => {
+    input.addEventListener("change", () => {
+      if (input.value === "everyone" && input.checked) {
+        preferenceInputs.forEach((other) => {
+          if (other !== input) other.checked = false;
+        });
+      } else if (input.value !== "everyone" && input.checked) {
+        everyoneInput.checked = false;
+      }
+    });
+  });
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -168,7 +198,7 @@
       if (!response.ok) {
         const fieldErrors = body.fields ? Object.values(body.fields).join(" ") : "";
         const messages = {
-          photo_storage_unavailable: "Photo storage is not configured yet. Please contact Sakinah support before submitting.",
+          photo_storage_unavailable: "Photo storage is not configured yet. Please contact Vibely support before submitting.",
           photo_upload_failed: "Telegram could not store your photo. Check the image and try again.",
           rate_limited: "Please wait a few minutes before submitting again.",
         };
@@ -179,7 +209,7 @@
       document.querySelector(".form-progress").hidden = true;
       result.hidden = false;
       result.innerHTML = body.status === "approved"
-        ? "<h2>Your profile is updated</h2><p>Your changes have been saved to your existing Sakinah account.</p>"
+        ? "<h2>Your profile is updated</h2><p>Your changes have been saved to your existing Vibely account.</p>"
         : "<h2>Your profile is with our review team</h2><p>We will notify you on Telegram when the review is complete.</p>";
       if (!body.location_resolved) {
         const note = document.createElement("p");
@@ -191,7 +221,7 @@
       if (body.status === "pending_review" && !body.review_notified) {
         const note = document.createElement("p");
         note.className = "form-message form-message-error";
-        note.textContent = "Your profile was saved, but the review team could not be notified automatically. Please contact Sakinah support.";
+        note.textContent = "Your profile was saved, but the review team could not be notified automatically. Please contact Vibely support.";
         note.style.marginTop = "16px";
         result.appendChild(note);
       }

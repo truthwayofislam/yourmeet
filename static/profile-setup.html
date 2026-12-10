@@ -3,8 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Create a Sakinah Profile</title>
-    <meta name="description" content="Create or update your Sakinah marriage-minded profile through the same account used by the Telegram bot." />
+    <title>Build your Vibely profile</title>
+    <meta name="description" content="Create or update your 18+ Vibely dating profile through the same account used by the Telegram bot." />
+    <meta name="theme-color" content="#a747ff" />
     <link rel="stylesheet" href="/static/css/site.css" />
     <script src="/static/js/profile-setup.js" defer></script>
   </head>
@@ -12,14 +13,14 @@
     <header class="site-header">
       <div class="container nav-shell">
         <a class="brand" href="/">
-          <img class="brand-mark" src="/static/img/sakinah-symbol.svg" alt="" />
-          <span>Sakinah</span>
+          <img class="brand-mark" src="/static/img/vibely-mark.svg" alt="" />
+          <span>Vibely</span>
         </a>
         <nav class="site-nav" aria-label="Main navigation">
           <a href="/">Home</a>
           <a href="/about">About</a>
           <a href="/how-it-works">How it works</a>
-          <a href="/profile-setup" aria-current="page">Profile setup</a>
+          <a href="/profile-setup" aria-current="page">Your profile</a>
           <a href="/privacy">Privacy</a>
           <a href="/terms">Terms</a>
         </nav>
@@ -30,11 +31,11 @@
     <main class="content-page">
       <div class="container content-shell profile-setup-shell">
         <section class="setup-intro">
-          <p class="eyebrow">Create your profile</p>
-          <h1>A considered introduction, in your own words.</h1>
+          <p class="eyebrow">Your next chapter starts here</p>
+          <h1>Make a profile that feels like you.</h1>
           <p class="lede">
-            Sign in with Telegram to use the same Sakinah account and profile as the bot. Your profile remains private
-            until it has passed the existing review process.
+            Sign in with Telegram to use the same Vibely account as the bot. Your profile stays private until it passes
+            review, and your match preferences are never shown on your public profile.
           </p>
         </section>
 
@@ -42,13 +43,12 @@
           <div>
             <h2 id="login-heading">Continue with Telegram</h2>
             <p>
-              Telegram verifies your account. We do not create a separate web account, so changes here and in the bot
-              stay attached to the same profile.
+              One account across web and bot—no extra password to remember.
             </p>
           </div>
           <div id="telegram-widget" data-bot-username="__BOT_USERNAME__"></div>
           <p id="telegram-unavailable" class="form-help" hidden>
-            Telegram sign-in is not configured yet. Please use the Sakinah bot while the site is being configured.
+            Telegram sign-in is not configured yet. Please use the Vibely bot while the site is being configured.
           </p>
           <p id="login-error" class="form-message form-message-error" role="alert" hidden></p>
         </section>
@@ -79,19 +79,20 @@
                 <span>Gender</span>
                 <select name="gender" required>
                   <option value="">Choose one</option>
-                  <option value="female">Female</option>
-                  <option value="male">Male</option>
+                  <option value="woman">Woman</option>
+                  <option value="man">Man</option>
+                  <option value="nonbinary">Non-binary</option>
+                  <option value="self_describe">Another identity</option>
                 </select>
               </label>
-              <input name="interested_in" type="hidden" value="" />
-              <div class="form-field">
-                <span>Marriage matches</span>
-                <p id="match-preference" class="form-help">Choose your gender to see how matches are selected.</p>
-              </div>
+              <label id="gender-self-description-field" class="form-field" hidden>
+                <span>How do you describe your gender?</span>
+                <input name="gender_self_description" minlength="2" maxlength="50" />
+              </label>
               <label class="form-field form-field-wide">
-                <span>City and country</span>
+                <span>Your city</span>
                 <input name="city" autocomplete="address-level2" minlength="2" maxlength="100" placeholder="For example, New Delhi, India" required />
-                <small>Include the country so your location is clear to members worldwide.</small>
+                <small>Add a city and country so nearby discovery works better.</small>
               </label>
             </div>
             <div class="form-actions form-actions-end">
@@ -100,33 +101,28 @@
           </fieldset>
 
           <fieldset class="form-step" data-step="1" hidden>
-            <legend>Faith and family</legend>
-            <p class="step-description">Share the values and intentions that matter in your search.</p>
+            <legend>Your vibe</legend>
+            <p class="step-description">Choose who you want to meet. You can update these preferences anytime.</p>
             <div class="form-grid">
+              <fieldset class="preference-group form-field-wide">
+                <legend>Who would you like to meet?</legend>
+                <div class="preference-options">
+                  <label><input type="checkbox" name="interested_in" value="man" /> <span>Men</span></label>
+                  <label><input type="checkbox" name="interested_in" value="woman" /> <span>Women</span></label>
+                  <label><input type="checkbox" name="interested_in" value="nonbinary" /> <span>Non-binary people</span></label>
+                  <label><input type="checkbox" name="interested_in" value="self_describe" /> <span>People with another gender</span></label>
+                  <label class="preference-everyone"><input type="checkbox" name="interested_in" value="everyone" /> <span>Everyone</span></label>
+                </div>
+                <small>These preferences stay private and are only used to suggest compatible profiles.</small>
+              </fieldset>
               <label class="form-field form-field-wide">
-                <span>Marriage intention</span>
-                <select name="marital_intent" required>
-                  <option value="serious_marriage">Serious marriage</option>
-                  <option value="family_building">Building a family</option>
-                  <option value="mutual_consideration">Getting to know one another with marriage in mind</option>
-                  <option value="open_to_guidance">Open to guidance</option>
+                <span>What kind of connection are you looking for?</span>
+                <select name="dating_intent" required>
+                  <option value="long_term">A long-term relationship</option>
+                  <option value="short_term">Something casual</option>
+                  <option value="new_friends">New friends</option>
+                  <option value="figuring_it_out">Still figuring it out</option>
                 </select>
-              </label>
-              <label class="form-field">
-                <span>Religious practice <small>(optional)</small></span>
-                <input name="deeni_level" maxlength="100" />
-              </label>
-              <label class="form-field">
-                <span>School of thought <small>(optional)</small></span>
-                <input name="sect" maxlength="100" />
-              </label>
-              <label class="form-field form-field-wide">
-                <span>Family values <small>(optional)</small></span>
-                <textarea name="family_values" rows="3" maxlength="200"></textarea>
-              </label>
-              <label class="form-check form-field-wide">
-                <input name="guardian_consented" type="checkbox" value="true" required />
-                <span>My wali or family is aware of my intention to seek marriage. Required before submission.</span>
               </label>
             </div>
             <div class="form-actions">
@@ -136,22 +132,22 @@
           </fieldset>
 
           <fieldset class="form-step" data-step="2" hidden>
-            <legend>Your introduction</legend>
-            <p class="step-description">Be sincere and specific. Keep personal contact details private.</p>
+            <legend>Your intro</legend>
+            <p class="step-description">Show a little personality. Keep personal contact details private.</p>
             <div class="form-grid">
               <label class="form-field form-field-wide">
                 <span>About you</span>
                 <textarea name="bio" rows="5" minlength="10" maxlength="300" required></textarea>
-                <small>10–300 characters. Say a little about your values, interests, and hopes for married life.</small>
+                <small>10–300 characters. Share your interests, personality, or what you enjoy doing.</small>
               </label>
               <label class="form-field form-field-wide">
-                <span>Profile photo</span>
+                <span>Your photo</span>
                 <input name="photo" type="file" accept="image/jpeg,image/png,image/webp" />
-                <small id="photo-help">JPEG, PNG, or WebP; maximum 5 MB. A photo is required before submission.</small>
+                <small id="photo-help">JPEG, PNG, or WebP; maximum 5 MB. A photo is required for review.</small>
               </label>
               <label class="form-check form-field-wide">
                 <input name="terms_accepted" type="checkbox" value="true" required />
-                <span>I agree to the <a href="/terms" target="_blank" rel="noopener">Terms</a> and have read the <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span>
+                <span>I confirm I am 18 or older, agree to the <a href="/terms" target="_blank" rel="noopener">Terms</a>, and have read the <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span>
               </label>
             </div>
             <p id="form-error" class="form-message form-message-error" role="alert" hidden></p>
@@ -168,7 +164,7 @@
 
     <footer class="site-footer">
       <div class="container footer-shell">
-        <div class="footer-note">Sakinah — serious Muslim matchmaking.</div>
+        <div class="footer-note">Vibely — meet your people, at your pace.</div>
         <div class="footer-links">
           <a href="/privacy">Privacy</a>
           <a href="/terms">Terms</a>

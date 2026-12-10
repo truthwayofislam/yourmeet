@@ -122,23 +122,27 @@ async def _send_pending_profile(bot, chat_id: str, user):
     except (ValueError, TypeError):
         interests = []
     intent_labels = {
-        "serious_marriage": "Serious marriage",
-        "family_building": "Building a family",
-        "mutual_consideration": "Getting to know with marriage in mind",
-        "open_to_guidance": "Open to guidance",
+        "long_term": "Long-term relationship",
+        "short_term": "Something casual",
+        "new_friends": "New friends",
+        "figuring_it_out": "Still figuring it out",
     }
-    marital_intent = getattr(user, "marital_intent", "serious_marriage") or "serious_marriage"
+    dating_intent = getattr(user, "dating_intent", "long_term") or "long_term"
+    gender_labels = {
+        "male": "Man",
+        "man": "Man",
+        "female": "Woman",
+        "woman": "Woman",
+        "nonbinary": "Non-binary",
+        "self_describe": getattr(user, "gender_self_description", "") or "Another identity",
+    }
     text = (
         f"\U0001f464 <b>Pending Profile #{user.id}</b>\n\n"
         f"Nickname: {esc(user.name)}\n"
         f"Age: {user.age}\n"
-        f"Gender: {esc(user.gender)}\n"
+        f"Gender: {esc(gender_labels.get(user.gender, user.gender or '-'))}\n"
         f"City: {esc((user.city or '')[:60]) or '-'}\n"
-        f"Marriage intention: {esc(intent_labels.get(marital_intent, 'Serious marriage'))}\n"
-        f"Religious practice: {esc((getattr(user, 'deeni_level', '') or '-')[:60])}\n"
-        f"School of thought: {esc((getattr(user, 'sect', '') or '-')[:60])}\n"
-        f"Family values: {esc((getattr(user, 'family_values', '') or '-')[:100])}\n"
-        f"Wali/family aware: {'Yes' if getattr(user, 'guardian_consented', 0) else 'No'}\n"
+        f"Looking for: {esc(intent_labels.get(dating_intent, 'Long-term relationship'))}\n"
         f"Bio: {esc((user.bio or '')[:200]) or '-'}\n"
         f"Interests: {', '.join(esc(i) for i in interests) or '-'}\n"
         f"Language: {user.language or 'en'}\n"
@@ -169,7 +173,7 @@ async def _send_pending_profile(bot, chat_id: str, user):
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _is_admin(update):
         return
-    await update.message.reply_text("👋 <b>Sakinah Admin Bot</b>\n\nUse /pending to review halal profiles.", parse_mode="HTML")
+    await update.message.reply_text("👋 <b>Vibely Admin Bot</b>\n\nUse /pending to review profiles.", parse_mode="HTML")
 
 
 async def cmd_pending(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -208,7 +212,7 @@ async def cmd_pending_all(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     lines = []
     for r in rows:
         uid, name, age, gender, photo, approved, rejected, blocked = r
-        g = "👩" if gender == "female" else ("👨" if gender == "male" else "❓")
+        g = "👩" if gender in {"female", "woman"} else ("👨" if gender in {"male", "man"} else "🧑")
         p = "📷" if photo else "❌"
         if blocked:
             st = "🚫BAN"
@@ -795,20 +799,20 @@ async def cmd_revoke_premium(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # Ready-made promo posts — /post <lang>. Text me link NAHI hota (anti-spam
 # bots links flag karte hain); poora link inline button ke andar chhupa hota hai.
 _PROMO_POSTS = {
-    "en": ("🌙 Looking for a halal, marriage-minded connection?\n\nSakinah helps Muslim families and individuals find respectful, serious, values-based matches — all inside Telegram.\nVerified profiles. No app install needed. 👇", "🌙 Open Sakinah — halal matchmaking"),
-    "hi": ("🌙 Kya aap halal aur serious rishta chahte hain?\n\nSakinah Muslim families aur individuals ko respectful, values-based matches ke liye milata hai — sab Telegram ke andar.\nVerified profiles. App install nahi chahiye. 👇", "🌙 Sakinah kholo — halal matchmaking"),
-    "es": ("🌙 ¿Buscas una conexión halal y seria?\n\nSakinah ayuda a familias e individuos musulmanes a encontrar coincidencias respetuosas y con valores — todo dentro de Telegram.\nPerfiles verificados. No hace falta instalar la app. 👇", "🌙 Abrir Sakinah — matchmaking halal"),
-    "ru": ("🌙 Ищете серьёзные, halal отношения?\n\nSakinah помогает мусульманским семьям и людям находить уважительные и ценностные совпадения — всё внутри Telegram.\nПроверенные профили. Установка приложения не требуется. 👇", "🌙 Открыть Sakinah — halal matchmaking"),
-    "pt": ("🌙 Procurando uma conexão halal e séria?\n\nSakinah conecta famílias e indivíduos muçulmanos com perfis respeitosos e com valores em comum — tudo dentro do Telegram.\nPerfis verificados. Sem instalar app. 👇", "🌙 Abrir Sakinah — matchmaking halal"),
-    "fr": ("🌙 Vous cherchez une connexion halal, sérieuse et respectueuse ?\n\nSakinah aide les familles et individus musulmans à trouver des profils compatibles et sérieux — tout directement dans Telegram.\nProfils vérifiés. Aucune app à installer. 👇", "🌙 Ouvrir Sakinah — matchmaking halal"),
-    "de": ("🌙 Auf der Suche nach einer halal, ernsthaften Verbindung?\n\nSakinah hilft muslimischen Familien und Einzelpersonen, respektvolle und werteorientierte Matches zu finden — alles direkt in Telegram.\nVerifizierte Profile. Keine App nötig. 👇", "🌙 Sakinah öffnen — halal matchmaking"),
-    "tr": ("🌙 Helal ve ciddi bir birlik mi arıyorsunuz?\n\nSakinah, Müslüman ailelere ve bireylere saygılı, değer odaklı eşleşmeler bulmada yardımcı olur — hepsi Telegram içinde.\nDoğrulanmış profiller. Uygulama kurmaya gerek yok. 👇", "🌙 Sakinah'ı Aç — helal eşleşme"),
-    "id": ("🌙 Mencari hubungan halal yang serius?\n\nSakinah membantu keluarga dan individu Muslim menemukan profil yang saling menghormati dan sesuai nilai — semua dalam Telegram.\nProfil terverifikasi. Tanpa install aplikasi. 👇", "🌙 Buka Sakinah — halal matchmaking"),
-    "ar": ("🌙 تبحثون عن علاقة halal جادة ومحترمة؟\n\nيساعدك Sakinah في العثور على ملفات شخصية متوافقة وقيمية داخل تيليجرام فقط.\nملفات شخصية موثقة. لا حاجة لتثبيت التطبيق. 👇", "🌙 افتح Sakinah — halal matchmaking"),
-    "ko": ("🌙 신중하고 할랄한 연결을 찾고 계신가요?\n\nSakinah은 무슬림 가정과 개인이 존중받고 가치관이 맞는 인연을 찾도록 도와줍니다 — 전부 텔레그램 안에서.\n인증된 프로필. 앱 설치 불필요. 👇", "🌙 Sakinah 열기 — halal matchmaking"),
-    "ja": ("🌙 真剣でハラルな出会いをお探しですか？\n\nSakinahは、敬意と価値観を大切にしながらイスラム教徒同士のマッチングを支援します — Telegram内で完結。\n本人確認済みプロフィール。アプリ不要。 👇", "🌙 Sakinahを開く — halal matchmaking"),
-    "zh": ("🌙 你在寻找严肃、符合伊斯兰规范的缘分吗？\n\nSakinah 帮助穆斯林家庭和个人在 Telegram 内找到尊重彼此、价值观一致的匹配。\n已验证资料。无需安装App。 👇", "🌙 打开 Sakinah — halal matchmaking"),
-    "it": ("🌙 Cerchi un legame halal serio e rispettoso?\n\nSakinah aiuta famiglie e individui musulmani a trovare profili compatibili e con valori condivisi — tutto dentro Telegram.\nProfili verificati. Nessuna app da installare. 👇", "🌙 Apri Sakinah — halal matchmaking"),
+    "en": ("✨ Meet people on your own terms.\n\nVibely is an inclusive dating community for adults 18+. Create your profile on Telegram and meet people with compatible preferences. 👇", "✨ Meet people on Vibely"),
+    "hi": ("✨ Apni sharton par naye logon se milein.\n\nVibely 18+ adults ke liye inclusive dating community hai. Telegram par profile banayein aur compatible preferences wale logon se milein. 👇", "✨ Vibely par logon se milein"),
+    "es": ("✨ Conoce gente a tu manera.\n\nVibely es una comunidad de citas inclusiva para mayores de 18 años. Crea tu perfil en Telegram y conoce personas con preferencias compatibles. 👇", "✨ Conoce gente en Vibely"),
+    "ru": ("✨ Знакомьтесь на своих условиях.\n\nVibely — инклюзивное сообщество знакомств для взрослых от 18 лет. Создайте профиль в Telegram и встречайте людей с совместимыми предпочтениями. 👇", "✨ Знакомьтесь в Vibely"),
+    "pt": ("✨ Conheça pessoas do seu jeito.\n\nVibely é uma comunidade de encontros inclusiva para maiores de 18 anos. Crie seu perfil no Telegram e conheça pessoas com preferências compatíveis. 👇", "✨ Conheça pessoas no Vibely"),
+    "fr": ("✨ Faites des rencontres à votre façon.\n\nVibely est une communauté de rencontres inclusive réservée aux adultes de 18 ans et plus. Créez votre profil sur Telegram et rencontrez des personnes aux préférences compatibles. 👇", "✨ Rencontrez des gens sur Vibely"),
+    "de": ("✨ Lerne Menschen auf deine Art kennen.\n\nVibely ist eine inklusive Dating-Community für Erwachsene ab 18 Jahren. Erstelle dein Profil auf Telegram und triff Menschen mit passenden Vorlieben. 👇", "✨ Lerne Menschen auf Vibely kennen"),
+    "tr": ("✨ Kendi tarzında yeni insanlarla tanış.\n\nVibely, 18 yaş ve üzeri yetişkinler için kapsayıcı bir tanışma topluluğudur. Telegram'da profilini oluştur ve tercihleri uyumlu kişilerle tanış. 👇", "✨ Vibely'de insanlarla tanış"),
+    "id": ("✨ Kenali orang dengan caramu sendiri.\n\nVibely adalah komunitas kencan inklusif untuk orang dewasa 18+. Buat profil di Telegram dan temui orang dengan preferensi yang cocok. 👇", "✨ Kenali orang di Vibely"),
+    "ar": ("✨ تعرّف على أشخاص بالطريقة التي تناسبك.\n\nVibely مجتمع تعارف شامل للبالغين من عمر 18 عامًا فما فوق. أنشئ ملفك على Telegram وتعرّف على أشخاص بتفضيلات متوافقة. 👇", "✨ تعرّف على أشخاص في Vibely"),
+    "ko": ("✨ 나다운 방식으로 새로운 사람을 만나보세요.\n\nVibely는 18세 이상을 위한 포용적인 데이팅 커뮤니티입니다. Telegram에서 프로필을 만들고 취향이 맞는 사람들을 만나보세요. 👇", "✨ Vibely에서 만나기"),
+    "ja": ("✨ 自分らしい出会いを見つけよう。\n\nVibelyは18歳以上のためのインクルーシブな出会いのコミュニティです。Telegramでプロフィールを作成し、希望が合う人と出会いましょう。 👇", "✨ Vibelyで出会う"),
+    "zh": ("✨ 按自己的节奏认识新朋友。\n\nVibely 是面向 18 岁及以上人群的包容性交友社区。在 Telegram 创建个人资料，认识偏好相互契合的人。👇", "✨ 在 Vibely 认识新朋友"),
+    "it": ("✨ Incontra persone a modo tuo.\n\nVibely è una community di incontri inclusiva per adulti dai 18 anni in su. Crea il tuo profilo su Telegram e conosci persone con preferenze compatibili. 👇", "✨ Incontra persone su Vibely"),
 }
 
 

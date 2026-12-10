@@ -1,0 +1,2 @@
+APP_NAME = "Vibely"
+TERMS_VERSION = 2

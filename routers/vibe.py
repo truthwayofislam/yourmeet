@@ -31,12 +31,12 @@ def _parse_dt(value) -> datetime | None:
 # ── Vibe Check ────────────────────────────────────────────────────────────────
 
 async def _fetch_question_from_ai() -> dict:
-    """Ask AI to generate a short marriage-compatibility question."""
+    """Ask AI to generate a light question for people getting to know each other."""
     if not GROQ_API_KEY:
         return {"question": "Night owl or early bird?", "option_a": "🦉 Night owl", "option_b": "🐦 Early bird"}
     prompt = (
-        "Generate 1 short, respectful either/or question for Muslims considering marriage. "
-        "Focus on values, family life, or everyday compatibility. Avoid flirtation, intimacy, and dating language. "
+        "Generate one short, fun, respectful either/or question for adults getting to know each other. "
+        "Focus on interests, preferences, or everyday life. Avoid sexual content and invasive questions. "
         "Return ONLY valid JSON like this: "
         '{"question": "...", "option_a": "emoji + short text", "option_b": "emoji + short text"} '
         "No explanation. Just JSON."
