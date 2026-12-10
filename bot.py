@@ -28,7 +28,7 @@ APP_URL = os.getenv("APP_URL", "")
 class PrivateCallbackQueryHandler(CallbackQueryHandler):
     """CallbackQueryHandler restricted to private chats.
 
-    PTB 21.3's CallbackQueryHandler has no filters= parameter, so the
+    CallbackQueryHandler has no filters= parameter, so the
     group-chat privacy lock lives in check_update instead.
     """
 
@@ -191,7 +191,7 @@ async def _track_bot_message(ctx, message_id: int):
 async def _reply(ctx, chat_id, text, **kwargs):
     """Send a message with the persistent reply keyboard attached.
 
-    PTB 21.3 has no set_default_reply_keyboard, so every response must
+    PTB has no set_default_reply_keyboard, so every response must
     carry the keyboard explicitly. This helper makes that uniform.
     """
     kwargs.setdefault("parse_mode", "HTML")
