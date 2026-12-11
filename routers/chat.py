@@ -12,6 +12,21 @@ _COLS = ", ".join(USER_COLS)
 BOT_TOKEN = os.getenv("TELEGRAM_BOTS_KEY", "")
 
 
+def _chat_offer_markup(session_id: int) -> dict:
+    return {
+        "inline_keyboard": [
+            [{
+                "text": "⏳ Extend Chat +30 Mins — 15 Stars",
+                "callback_data": f"chatpay:30:{session_id}",
+            }],
+            [{
+                "text": "♾️ Unlimited for This Match — 40 Stars",
+                "callback_data": f"chatpay:unlimited:{session_id}",
+            }],
+        ]
+    }
+
+
 @router.post("/chat/start/{match_id}")
 async def start_chat(match_id: int, db=Depends(get_db), current_user=Depends(get_current_user)):
     if not current_user:
@@ -227,8 +242,8 @@ async def forward_message(tg_id_from: str, text: str, db, preferred_tg: str = No
             db.execute("UPDATE chat_sessions SET is_active=0 WHERE id=?", (session_id,))
             db.commit()
             # Notify BOTH users that chat ended
-            await _notify_chat_end(tg1)
-            await _notify_chat_end(tg2)
+            await _notify_chat_end(tg1, session_id)
+            await _notify_chat_end(tg2, session_id)
             return False
 
     target_tg_id = tg2 if tg1 == tg_id_from else tg1
@@ -304,12 +319,39 @@ async def cleanup_expired_sessions(db):
             try:
                 db.execute("UPDATE chat_sessions SET is_active=0 WHERE id=?", (session_id,))
                 db.commit()
-                await _notify_chat_end(tg1)
-                await _notify_chat_end(tg2)
+                await _notify_chat_end(tg1, session_id)
+                await _notify_chat_end(tg2, session_id)
             except Exception as e:
                 print(f"[CHAT CLEANUP] session {session_id} failed: {e}")
     except Exception as e:
         print(f"[CHAT CLEANUP] error: {e}")
+
+
+async def notify_expiring_sessions(db):
+    """Offer one paid extension when a free chat has about a minute left."""
+    try:
+        sessions = db.execute(
+            """SELECT id,user1_tg_id,user2_tg_id FROM chat_sessions
+               WHERE is_active=1 AND is_premium_chat=0
+                 AND expires_at > datetime('now')
+                 AND expires_at <= datetime('now','+1 minute')
+                 AND extension_notified=0"""
+        ).fetchall()
+        for session_id, tg1, tg2 in sessions:
+            try:
+                db.execute(
+                    "UPDATE chat_sessions SET extension_notified=1 "
+                    "WHERE id=? AND extension_notified=0",
+                    (session_id,),
+                )
+                db.commit()
+            except Exception as e:
+                print(f"[CHAT EXTEND] reminder state save failed for {session_id}: {e}")
+                continue
+            await _notify_chat_expiring(tg1, session_id)
+            await _notify_chat_expiring(tg2, session_id)
+    except Exception as e:
+        print(f"[CHAT EXTEND] reminder scan failed: {e}")
 
 
 async def notify_missed_chats(db):
@@ -394,22 +436,53 @@ async def _notify_chat_start(tg_id: str, other_name: str, duration: str, lang: s
         pass
 
 
-async def _notify_chat_end(tg_id: str):
+async def _notify_chat_expiring(tg_id: str, session_id: int):
     token = os.getenv("TELEGRAM_BOTS_KEY", "")
     if not tg_id or not token:
         return
     from strings import get as s
-    text = s(_user_lang(tg_id), "chat_ended")
     import httpx
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            await client.post(
+            response = await client.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
                 json={
                     "chat_id": tg_id,
-                    "text": text,
+                    "text": s(_user_lang(tg_id), "chat_ending_soon"),
                     "parse_mode": "HTML",
+                    "reply_markup": _chat_offer_markup(session_id),
                 },
             )
-    except Exception:
-        pass
+        if not response.is_success:
+            print(f"[CHAT EXTEND] reminder failed for {tg_id}: HTTP {response.status_code}")
+    except Exception as e:
+        print(f"[CHAT EXTEND] reminder failed for {tg_id}: {e}")
+
+
+async def _notify_chat_end(tg_id: str, session_id: int | None = None):
+    token = os.getenv("TELEGRAM_BOTS_KEY", "")
+    if not tg_id or not token:
+        return
+    from strings import get as s
+    text = s(
+        _user_lang(tg_id),
+        "chat_ended_offer" if session_id else "chat_ended",
+    )
+    payload = {
+        "chat_id": tg_id,
+        "text": text,
+        "parse_mode": "HTML",
+    }
+    if session_id:
+        payload["reply_markup"] = _chat_offer_markup(session_id)
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json=payload,
+            )
+        if not response.is_success:
+            print(f"[CHAT END] notify failed for {tg_id}: HTTP {response.status_code}")
+    except Exception as e:
+        print(f"[CHAT END] notify failed for {tg_id}: {e}")

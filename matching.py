@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 
 
 GENDER_CODES = frozenset({"man", "woman", "nonbinary", "self_describe"})
@@ -56,4 +57,62 @@ def is_compatible(
     return (
         candidate_gender_code in parse_preferences(user_preferences)
         and user_gender_code in parse_preferences(candidate_preferences)
+    )
+
+
+def candidate_accepts_age(age: object, min_age: object, max_age: object) -> bool:
+    try:
+        age_value = int(age)
+    except (TypeError, ValueError):
+        return False
+
+    def filter_value(value):
+        try:
+            return max(0, int(value or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    minimum = filter_value(min_age)
+    maximum = filter_value(max_age)
+    return not (minimum and age_value < minimum) and not (
+        maximum and age_value > maximum
+    )
+
+
+def interest_overlap_count(first: object, second: object) -> int:
+    def values(value):
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return set()
+            try:
+                value = json.loads(raw)
+            except json.JSONDecodeError:
+                value = [raw]
+        if not isinstance(value, (list, tuple, set)):
+            return set()
+        return {
+            item.strip().casefold()
+            for item in value
+            if isinstance(item, str) and item.strip()
+        }
+
+    return len(values(first) & values(second))
+
+
+def discovery_rank(
+    priority: int, activity_bucket: int, last_active: object, shared_interests: int
+) -> tuple[int, int, int, float]:
+    try:
+        active_at = datetime.fromisoformat(str(last_active))
+        if active_at.tzinfo is None:
+            active_at = active_at.replace(tzinfo=timezone.utc)
+        active_timestamp = active_at.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        active_timestamp = 0.0
+    return (
+        int(priority),
+        int(activity_bucket),
+        -max(0, int(shared_interests)),
+        -active_timestamp,
     )

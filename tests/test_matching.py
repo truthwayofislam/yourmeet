@@ -1,6 +1,13 @@
 import unittest
 
-from matching import is_compatible, normalize_gender, parse_preferences
+from matching import (
+    candidate_accepts_age,
+    discovery_rank,
+    interest_overlap_count,
+    is_compatible,
+    normalize_gender,
+    parse_preferences,
+)
 
 
 class MatchingTests(unittest.TestCase):
@@ -33,6 +40,22 @@ class MatchingTests(unittest.TestCase):
     def test_invalid_or_empty_preferences_do_not_match(self):
         self.assertFalse(is_compatible("man", "", "woman", ["man"]))
         self.assertFalse(is_compatible("unknown", ["everyone"], "woman", ["everyone"]))
+
+    def test_candidate_age_preferences_are_reciprocal_and_unset_is_unlimited(self):
+        self.assertTrue(candidate_accepts_age(25, 25, 35))
+        self.assertFalse(candidate_accepts_age(20, 25, 35))
+        self.assertFalse(candidate_accepts_age(36, 25, 35))
+        self.assertTrue(candidate_accepts_age(20, 0, 0))
+
+    def test_discovery_rank_preserves_priority_then_activity_then_interest(self):
+        boosted_but_inactive = discovery_rank(0, 1, "", 0)
+        recent_nonboosted = discovery_rank(1, 0, "2026-12-10 10:00:00", 3)
+        recent_shared = discovery_rank(2, 0, "2026-12-10 10:00:00", 1)
+        recent_unshared = discovery_rank(2, 0, "2026-12-10 11:00:00", 0)
+
+        self.assertLess(boosted_but_inactive, recent_nonboosted)
+        self.assertLess(recent_shared, recent_unshared)
+        self.assertEqual(interest_overlap_count(["Coffee", "Books"], '["books","Running"]'), 1)
 
 
 if __name__ == "__main__":

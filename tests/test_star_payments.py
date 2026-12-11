@@ -1,12 +1,17 @@
 import os
+import secrets
 import sqlite3
 import unittest
-from datetime import datetime
-from unittest.mock import patch
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-os.environ.setdefault("SECRET_KEY", "unit-test-only")
+os.environ.setdefault("SECRET_KEY", secrets.token_hex(32))
 
+import bot
+from database import DuplicateError
 from routers import payment
+from routers.chat import notify_expiring_sessions
 
 
 class TestDatabase:
@@ -47,6 +52,12 @@ class TestDatabase:
                 currency TEXT NOT NULL,
                 created_at TEXT DEFAULT (datetime('now'))
             );
+            CREATE TABLE telegram_star_refunds (
+                purchase_id TEXT PRIMARY KEY,
+                charge_id TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT DEFAULT (datetime('now'))
+            );
             CREATE TABLE premium_grants (
                 purchase_id TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -57,6 +68,31 @@ class TestDatabase:
                 user_id INTEGER NOT NULL,
                 expires_at TEXT NOT NULL
             );
+            CREATE TABLE chat_sessions (
+                id INTEGER PRIMARY KEY,
+                user1_id INTEGER NOT NULL,
+                user2_id INTEGER NOT NULL,
+                user1_tg_id TEXT NOT NULL,
+                user2_tg_id TEXT NOT NULL,
+                is_premium_chat INTEGER DEFAULT 0,
+                expires_at TEXT,
+                is_active INTEGER DEFAULT 1,
+                extension_notified INTEGER DEFAULT 0
+            );
+            CREATE TABLE chat_purchase_grants (
+                purchase_id TEXT PRIMARY KEY,
+                session_id INTEGER NOT NULL,
+                product TEXT NOT NULL,
+                expires_at TEXT DEFAULT '',
+                created_at TEXT DEFAULT (datetime('now'))
+            );
+            CREATE UNIQUE INDEX idx_chat_unlimited_once
+                ON chat_purchase_grants(session_id) WHERE product='chat_unlimited';
+            CREATE TABLE matches (
+                id INTEGER PRIMARY KEY,
+                user1_id INTEGER NOT NULL,
+                user2_id INTEGER NOT NULL
+            );
             CREATE TABLE unlocked_likes (
                 user_id INTEGER NOT NULL,
                 liker_id INTEGER NOT NULL,
@@ -65,8 +101,10 @@ class TestDatabase:
                 PRIMARY KEY (user_id, liker_id)
             );
             CREATE TABLE likes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 from_user INTEGER NOT NULL,
-                to_user INTEGER NOT NULL
+                to_user INTEGER NOT NULL,
+                is_super INTEGER DEFAULT 0
             );
             CREATE TABLE user_blocks (
                 blocker_id INTEGER NOT NULL,
@@ -85,7 +123,10 @@ class TestDatabase:
         self.connection.commit()
 
     def execute(self, query, params=()):
-        return self.connection.execute(query, params)
+        try:
+            return self.connection.execute(query, params)
+        except sqlite3.IntegrityError as e:
+            raise DuplicateError(str(e)) from e
 
     def begin(self):
         if not self.connection.in_transaction:
@@ -113,6 +154,9 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.db = TestDatabase()
 
+    def tearDown(self):
+        self.db.connection.close()
+
     def add_purchase(self, product, amount, target_id=None, purchase_id="purchase-1"):
         self.db.execute(
             """INSERT INTO star_purchases
@@ -122,6 +166,27 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
         )
         self.db.commit()
         return f"{product}:{purchase_id}"
+
+    def add_chat_session(
+        self,
+        session_id=500,
+        expires_at="2099-01-01 12:00:00",
+        is_active=1,
+        matched=True,
+    ):
+        self.db.execute("INSERT INTO users (id,telegram_id) VALUES (2,'200')")
+        if matched:
+            self.db.execute(
+                "INSERT INTO matches (id,user1_id,user2_id) VALUES (1,1,2)"
+            )
+        self.db.execute(
+            """INSERT INTO chat_sessions
+               (id,user1_id,user2_id,user1_tg_id,user2_tg_id,is_premium_chat,
+                expires_at,is_active)
+               VALUES (?,?,?,'100','200',0,?,?)""",
+            (session_id, 1, 2, expires_at, is_active),
+        )
+        self.db.commit()
 
     async def test_unified_invoice_tracks_a_single_use_boost_purchase(self):
         bot = FakeBot()
@@ -139,6 +204,154 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT product,status FROM star_purchases"
             ).fetchone(),
             ("boost_30m", "pending"),
+        )
+
+    async def test_rewind_without_a_previous_skip_is_rejected_before_invoice(self):
+        bot_client = FakeBot()
+        with patch.object(payment, "get_conn", return_value=self.db):
+            with self.assertRaises(ValueError):
+                await payment.send_star_invoice(
+                    "100", "Rewind", "rewind_last", 10, bot=bot_client
+                )
+
+        self.assertIsNone(bot_client.invoice)
+
+    async def test_chat_extension_applies_to_both_and_duplicate_delivery_does_not_stack(self):
+        self.add_chat_session()
+        bot_client = FakeBot()
+        with patch.object(payment, "get_conn", return_value=self.db):
+            payload = await payment.send_star_invoice(
+                "100",
+                "Extend chat",
+                "chat_extend_30m",
+                15,
+                target_id=500,
+                bot=bot_client,
+            )
+        self.assertEqual(bot_client.invoice["prices"][0]["amount"], 15)
+
+        with self.subTest("first payment"):
+            purchase = payment.handle_successful_payment(
+                "100", payload, "chat-charge", "XTR", 15, self.db
+            )
+        duplicate = payment.handle_successful_payment(
+            "100", payload, "chat-charge", "XTR", 15, self.db
+        )
+
+        self.assertEqual(purchase["status"], "completed")
+        self.assertIsNone(duplicate)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT expires_at,is_active FROM chat_sessions WHERE id=500"
+            ).fetchone(),
+            ("2099-01-01 12:30:00", 1),
+        )
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM chat_purchase_grants").fetchone()[0],
+            1,
+        )
+
+    async def test_chat_unlimited_reactivates_expired_match_for_both_users(self):
+        self.add_chat_session(
+            expires_at="2000-01-01 00:00:00",
+            is_active=0,
+        )
+        bot_client = FakeBot()
+        with patch.object(payment, "get_conn", return_value=self.db):
+            payload = await payment.send_star_invoice(
+                "100",
+                "Unlimited chat",
+                "chat_unlimited",
+                40,
+                target_id=500,
+                bot=bot_client,
+            )
+
+        purchase = payment.handle_successful_payment(
+            "100", payload, "unlimited-charge", "XTR", 40, self.db
+        )
+
+        self.assertEqual(purchase["status"], "completed")
+        self.assertEqual(
+            self.db.execute(
+                "SELECT is_premium_chat,expires_at,is_active "
+                "FROM chat_sessions WHERE id=500"
+            ).fetchone(),
+            (1, None, 1),
+        )
+
+    async def test_chat_extension_invoice_rejects_unmatched_session(self):
+        self.add_chat_session(matched=False)
+        bot_client = FakeBot()
+        with patch.object(payment, "get_conn", return_value=self.db):
+            with self.assertRaises(ValueError):
+                await payment.send_star_invoice(
+                    "100",
+                    "Extend chat",
+                    "chat_extend_30m",
+                    15,
+                    target_id=500,
+                    bot=bot_client,
+                )
+        self.assertIsNone(bot_client.invoice)
+
+    async def test_chat_payment_after_unmatch_is_claimed_for_one_refund(self):
+        self.add_chat_session()
+        bot_client = FakeBot()
+        with patch.object(payment, "get_conn", return_value=self.db):
+            payload = await payment.send_star_invoice(
+                "100",
+                "Extend chat",
+                "chat_extend_30m",
+                15,
+                target_id=500,
+                bot=bot_client,
+            )
+        self.db.execute("DELETE FROM matches")
+        self.db.commit()
+
+        purchase = payment.handle_successful_payment(
+            "100", payload, "unmatched-chat-charge", "XTR", 15, self.db
+        )
+        duplicate = payment.handle_successful_payment(
+            "100", payload, "unmatched-chat-charge", "XTR", 15, self.db
+        )
+
+        self.assertEqual(purchase["status"], "refund_pending")
+        self.assertTrue(purchase["refund_claimed"])
+        self.assertIsNone(duplicate)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM telegram_star_refunds"
+            ).fetchone(),
+            ("pending",),
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM star_purchases"
+            ).fetchone(),
+            ("refund_pending",),
+        )
+
+    async def test_expiring_chat_offer_is_sent_once_to_each_match(self):
+        self.add_chat_session(
+            expires_at=(datetime.utcnow() + timedelta(seconds=30)).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+        )
+
+        with patch(
+            "routers.chat._notify_chat_expiring", new_callable=AsyncMock
+        ) as notify:
+            await notify_expiring_sessions(self.db)
+            await notify_expiring_sessions(self.db)
+
+        self.assertEqual(notify.await_count, 2)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT extension_notified FROM chat_sessions WHERE id=500"
+            ).fetchone(),
+            (1,),
         )
 
     def test_checkout_rejects_wrong_owner_and_amount(self):
@@ -293,6 +506,228 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.db.execute("SELECT COUNT(*) FROM telegram_star_payments").fetchone()[0],
             1,
+        )
+
+    def test_refund_claim_prevents_second_refund_attempt(self):
+        self.add_purchase("icebreaker", 20, target_id=2)
+        self.db.execute(
+            "UPDATE star_purchases SET status='refund_pending' WHERE purchase_id='purchase-1'"
+        )
+        self.db.commit()
+
+        self.assertTrue(
+            payment.claim_star_refund("purchase-1", "refund-charge", self.db)
+        )
+        self.assertFalse(
+            payment.claim_star_refund("purchase-1", "refund-charge", self.db)
+        )
+        payment.finish_star_refund("purchase-1", self.db)
+
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM telegram_star_refunds WHERE purchase_id='purchase-1'"
+            ).fetchone(),
+            ("refunded",),
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM star_purchases WHERE purchase_id='purchase-1'"
+            ).fetchone(),
+            ("refunded",),
+        )
+
+    async def test_likes_empty_state_does_not_offer_reveal(self):
+        message = SimpleNamespace(
+            delete=AsyncMock(),
+            reply_text=AsyncMock(return_value=SimpleNamespace(message_id=9)),
+        )
+        update = SimpleNamespace(
+            message=message,
+            effective_user=SimpleNamespace(id=100),
+            effective_chat=SimpleNamespace(id=100),
+        )
+        ctx = SimpleNamespace(user_data={})
+        user = SimpleNamespace(id=1, language="en", is_premium=False)
+
+        with (
+            patch.object(bot, "_get_user", return_value=user),
+            patch.object(bot, "_cleanup_chat", new_callable=AsyncMock),
+            patch.object(bot, "_track_bot_message", new_callable=AsyncMock),
+            patch("database.get_conn", return_value=self.db),
+        ):
+            await bot.cmd_likes(update, ctx)
+
+        markup = message.reply_text.await_args.kwargs["reply_markup"]
+        self.assertNotIn("reveal:", repr(markup))
+
+    async def test_icebreaker_note_rejects_empty_and_overlong_input(self):
+        for note in ("", "x" * 101):
+            with self.subTest(length=len(note)):
+                self.db.execute(
+                    "INSERT INTO star_purchases "
+                    "(purchase_id,user_id,telegram_user_id,product,target_id,amount_stars,status) "
+                    "VALUES ('purchase-1',1,'100','icebreaker',2,20,'awaiting_note')"
+                )
+                self.db.commit()
+                message = SimpleNamespace(
+                    reply_text=AsyncMock(return_value=SimpleNamespace(message_id=10))
+                )
+                update = SimpleNamespace(
+                    message=message,
+                    effective_user=SimpleNamespace(id=100),
+                )
+                ctx = SimpleNamespace(user_data={})
+                with (
+                    patch.object(bot, "_track_bot_message", new_callable=AsyncMock),
+                    patch("database.get_conn", return_value=self.db),
+                ):
+                    handled = await bot._process_icebreaker_note(update, ctx, note)
+
+                self.assertTrue(handled)
+                self.assertEqual(
+                    self.db.execute(
+                        "SELECT status,note FROM star_purchases WHERE purchase_id='purchase-1'"
+                    ).fetchone(),
+                    ("awaiting_note", ""),
+                )
+                self.db.execute("DELETE FROM star_purchases WHERE purchase_id='purchase-1'")
+                self.db.commit()
+
+    async def test_icebreaker_note_accepts_exactly_100_characters(self):
+        self.db.execute(
+            "INSERT INTO star_purchases "
+            "(purchase_id,user_id,telegram_user_id,product,target_id,amount_stars,status) "
+            "VALUES ('purchase-1',1,'100','icebreaker',2,20,'awaiting_note')"
+        )
+        self.db.commit()
+        message = SimpleNamespace(
+            reply_text=AsyncMock(return_value=SimpleNamespace(message_id=11))
+        )
+        update = SimpleNamespace(
+            message=message,
+            effective_user=SimpleNamespace(id=100),
+        )
+        ctx = SimpleNamespace(user_data={})
+        note = "x" * 100
+        with (
+            patch.object(bot, "_get_user", return_value=None),
+            patch.object(bot, "_track_bot_message", new_callable=AsyncMock),
+            patch("database.get_conn", return_value=self.db),
+        ):
+            handled = await bot._process_icebreaker_note(update, ctx, note)
+
+        self.assertTrue(handled)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status,note FROM star_purchases WHERE purchase_id='purchase-1'"
+            ).fetchone(),
+            ("note_ready", note),
+        )
+
+    async def test_unavailable_icebreaker_refund_is_claimed_before_api_and_not_retried(self):
+        self.add_purchase("icebreaker", 20, target_id=2)
+        self.db.execute(
+            "UPDATE star_purchases SET status='note_ready' WHERE purchase_id='purchase-1'"
+        )
+        self.db.execute(
+            """INSERT INTO telegram_star_payments
+               (charge_id,purchase_id,user_id,telegram_user_id,amount_stars,currency)
+               VALUES ('charge-1','purchase-1',1,'100',20,'XTR')"""
+        )
+        self.db.commit()
+
+        message = SimpleNamespace(
+            reply_text=AsyncMock(return_value=SimpleNamespace(message_id=12))
+        )
+        update = SimpleNamespace(
+            message=message,
+            effective_user=SimpleNamespace(id=100),
+        )
+        refund_star_payment = AsyncMock()
+        ctx = SimpleNamespace(
+            user_data={},
+            bot=SimpleNamespace(refund_star_payment=refund_star_payment),
+        )
+
+        with (
+            patch.object(bot, "_get_user", return_value=SimpleNamespace(id=1)),
+            patch.object(bot, "_track_bot_message", new_callable=AsyncMock),
+            patch("database.get_conn", return_value=self.db),
+            patch("database.USER_COLS", ["id"]),
+            patch(
+                "routers.payment.finish_star_refund",
+                side_effect=RuntimeError("database unavailable"),
+            ),
+        ):
+            handled = await bot._process_icebreaker_note(update, ctx, "hello")
+            retry_handled = await bot._process_icebreaker_note(update, ctx, "hello")
+
+        self.assertTrue(handled)
+        self.assertFalse(retry_handled)
+        refund_star_payment.assert_awaited_once()
+        self.assertIn(
+            "couldn't save its status",
+            message.reply_text.await_args.args[0],
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM telegram_star_refunds WHERE purchase_id='purchase-1'"
+            ).fetchone(),
+            ("pending",),
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM star_purchases WHERE purchase_id='purchase-1'"
+            ).fetchone(),
+            ("refund_pending",),
+        )
+
+    async def test_uncertain_telegram_refund_is_not_retried(self):
+        self.add_purchase("icebreaker", 20, target_id=2)
+        self.db.execute(
+            "UPDATE star_purchases SET status='note_ready' WHERE purchase_id='purchase-1'"
+        )
+        self.db.execute(
+            """INSERT INTO telegram_star_payments
+               (charge_id,purchase_id,user_id,telegram_user_id,amount_stars,currency)
+               VALUES ('charge-1','purchase-1',1,'100',20,'XTR')"""
+        )
+        self.db.commit()
+
+        message = SimpleNamespace(
+            reply_text=AsyncMock(return_value=SimpleNamespace(message_id=13))
+        )
+        update = SimpleNamespace(
+            message=message,
+            effective_user=SimpleNamespace(id=100),
+        )
+        refund_star_payment = AsyncMock(side_effect=RuntimeError("timeout"))
+        ctx = SimpleNamespace(
+            user_data={},
+            bot=SimpleNamespace(refund_star_payment=refund_star_payment),
+        )
+
+        with (
+            patch.object(bot, "_get_user", return_value=SimpleNamespace(id=1)),
+            patch.object(bot, "_track_bot_message", new_callable=AsyncMock),
+            patch("database.get_conn", return_value=self.db),
+            patch("database.USER_COLS", ["id"]),
+        ):
+            handled = await bot._process_icebreaker_note(update, ctx, "hello")
+            retry_handled = await bot._process_icebreaker_note(update, ctx, "hello")
+
+        self.assertTrue(handled)
+        self.assertFalse(retry_handled)
+        refund_star_payment.assert_awaited_once()
+        self.assertIn(
+            "couldn't be confirmed",
+            message.reply_text.await_args.args[0],
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM telegram_star_refunds WHERE purchase_id='purchase-1'"
+            ).fetchone(),
+            ("pending",),
         )
 
 

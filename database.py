@@ -321,7 +321,8 @@ def init_db():
             family_values TEXT DEFAULT '',
             guardian_consented INTEGER DEFAULT 0,
             terms_version INTEGER DEFAULT 0,
-            created_at TEXT DEFAULT (datetime('now'))
+            created_at TEXT DEFAULT (datetime('now')),
+            last_active TEXT DEFAULT ''
         )""",
         """CREATE TABLE IF NOT EXISTS likes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -360,6 +361,12 @@ def init_db():
             telegram_user_id TEXT NOT NULL,
             amount_stars INTEGER NOT NULL,
             currency TEXT NOT NULL,
+            created_at TEXT DEFAULT (datetime('now'))
+        )""",
+        """CREATE TABLE IF NOT EXISTS telegram_star_refunds (
+            purchase_id TEXT PRIMARY KEY,
+            charge_id TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL DEFAULT 'pending',
             created_at TEXT DEFAULT (datetime('now'))
         )""",
         """CREATE TABLE IF NOT EXISTS premium_grants (
@@ -402,8 +409,18 @@ def init_db():
             expires_at TEXT,
             is_active INTEGER DEFAULT 1,
             missed_notified INTEGER DEFAULT 0,
+            extension_notified INTEGER DEFAULT 0,
             created_at TEXT DEFAULT (datetime('now'))
         )""",
+        """CREATE TABLE IF NOT EXISTS chat_purchase_grants (
+            purchase_id TEXT PRIMARY KEY,
+            session_id INTEGER NOT NULL,
+            product TEXT NOT NULL,
+            expires_at TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now'))
+        )""",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_unlimited_once "
+        "ON chat_purchase_grants(session_id) WHERE product='chat_unlimited'",
         """CREATE TABLE IF NOT EXISTS vibe_questions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             question TEXT NOT NULL,
@@ -548,6 +565,7 @@ def init_db():
         "ALTER TABLE users ADD COLUMN guardian_consented INTEGER DEFAULT 0",
         "ALTER TABLE users ADD COLUMN terms_version INTEGER DEFAULT 0",
         "ALTER TABLE chat_sessions ADD COLUMN missed_notified INTEGER DEFAULT 0",
+        "ALTER TABLE chat_sessions ADD COLUMN extension_notified INTEGER DEFAULT 0",
         "ALTER TABLE vibe_answers ADD COLUMN date TEXT DEFAULT ''",
         # Premium-offer memory: how many days the admin gifted this user —
         # their referral reward equals this when their link brings 3 users.
@@ -555,11 +573,17 @@ def init_db():
         # Telegram file_ids are bot-scoped: browse needs the MAIN bot's id
         # (users.photo), admin review needs the ADMIN bot's re-uploaded id.
         "ALTER TABLE users ADD COLUMN photo_admin TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN last_active TEXT DEFAULT ''",
     ]:
         try:
             conn.execute(alter)
         except Exception:
             pass  # column already exists
+
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_users_last_active ON users(last_active)")
+    except Exception as e:
+        print(f"[DB] last_active index creation failed: {e}")
 
     try:
         conn.execute(
@@ -607,6 +631,7 @@ USER_COLS = [
     "marital_intent", "dating_intent", "deeni_level", "sect", "family_values", "guardian_consented",
     "terms_version",
     "photo_admin",
+    "last_active",
     ]
 USER_SELECT = ", ".join(USER_COLS)
 

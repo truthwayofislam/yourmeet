@@ -6,12 +6,19 @@ warnings.filterwarnings("ignore", message=".*per_message=False.*", category=User
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, ConversationHandler, filters, ContextTypes,
+    MessageHandler, ConversationHandler, TypeHandler, filters, ContextTypes,
 )
 from strings import get as s
 from textsafe import esc
 import ratelimit
-from matching import GENDER_CODES, is_compatible, parse_preferences
+from matching import (
+    GENDER_CODES,
+    candidate_accepts_age,
+    discovery_rank,
+    interest_overlap_count,
+    is_compatible,
+    parse_preferences,
+)
 from product import APP_NAME, TERMS_VERSION
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOTS_KEY", "")
@@ -41,6 +48,7 @@ class PrivateCallbackQueryHandler(CallbackQueryHandler):
 
 def build_bot() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(TypeHandler(Update, touch_user_activity), group=-1)
 
     # The bot is strictly a PRIVATE-chat product. Without ChatType.PRIVATE
     # filters, adding it to a group would leak: /browse would post profile
@@ -119,6 +127,9 @@ def build_bot() -> Application:
     app.add_handler(PrivateCallbackQueryHandler(cb_unmatch, pattern=r"^unmatch:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_block_user, pattern=r"^blockuser:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_chat_match, pattern=r"^chat_match:"))
+    app.add_handler(PrivateCallbackQueryHandler(
+        cb_chat_purchase, pattern=r"^chatpay:(?:30|unlimited):\d+$"
+    ))
     app.add_handler(CommandHandler("about", cmd_about, filters=PRIV))
     app.add_handler(PrivateCallbackQueryHandler(cb_cmd, pattern=r"^cmd:"))
     from telegram.ext import PreCheckoutQueryHandler
@@ -144,6 +155,27 @@ async def error_handler(update, context):
 
 def _lang(update: Update) -> str:
     return (update.effective_user.language_code or "en")[:2]
+
+
+async def touch_user_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    actor = update.effective_user
+    if not actor or actor.is_bot:
+        return
+    from database import get_conn
+    db = None
+    try:
+        db = get_conn()
+        db.execute(
+            """UPDATE users SET last_active=datetime('now')
+               WHERE telegram_id=? AND COALESCE(last_active,'') < datetime('now','-5 minutes')""",
+            (str(actor.id),),
+        )
+        db.commit()
+    except Exception as e:
+        print(f"[ACTIVITY] last_active update failed for {actor.id}: {e}")
+    finally:
+        if db:
+            db.close()
 
 
 def _get_user(tg_id: str):
@@ -977,18 +1009,28 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
     # People who liked you surfacing first directly raises match rate.
     force_sql = "AND id=?" if force_profile_id else ""
     rows = db.execute(
-        f"""SELECT {cols} FROM users
+        f"""SELECT {cols},
+                   CASE
+                       WHEN boosted_until > datetime('now')
+                         OR id IN (SELECT user_id FROM boost_grants WHERE expires_at > datetime('now'))
+                       THEN 0
+                       WHEN id IN (SELECT from_user FROM likes WHERE to_user=?) THEN 1
+                       ELSE 2
+                   END AS discovery_priority,
+                   CASE WHEN last_active >= datetime('now','-72 hours')
+                        THEN 0 ELSE 1 END AS activity_bucket
+            FROM users
             WHERE id NOT IN ({placeholders})
             {age_sql}
             {force_sql}
             AND is_blocked=0 AND is_rejected=0 AND is_approved=1
-            ORDER BY CASE
-                WHEN boosted_until > datetime('now')
-                  OR id IN (SELECT user_id FROM boost_grants WHERE expires_at > datetime('now'))
-                THEN 0
-                WHEN id IN (SELECT from_user FROM likes WHERE to_user=?) THEN 1
-                ELSE 2 END, RANDOM()""",
-        (*excluded, *age_params, *((force_profile_id,) if force_profile_id else ()), user.id),
+            ORDER BY discovery_priority, activity_bucket, RANDOM()""",
+        (
+            user.id,
+            *excluded,
+            *age_params,
+            *((force_profile_id,) if force_profile_id else ()),
+        ),
     ).fetchall()
     liked_me = {r[0] for r in db.execute(
         "SELECT from_user FROM likes WHERE to_user=?", (user.id,)
@@ -996,14 +1038,20 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
     db.close()
 
     # Apply distance filter in Python
-    profile = None
+    ranked_profiles = []
     for r in rows:
-        candidate = row_to_user(r)
+        candidate = row_to_user(r[:len(USER_COLS)])
         if not is_compatible(
             user.gender,
             getattr(user, "interested_in", ""),
             candidate.gender,
             getattr(candidate, "interested_in", ""),
+        ):
+            continue
+        if not candidate_accepts_age(
+            user.age,
+            getattr(candidate, "min_age", 0),
+            getattr(candidate, "max_age", 0),
         ):
             continue
         if max_distance and getattr(user, "lat", 0) and getattr(candidate, "lat", 0):
@@ -1013,8 +1061,18 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
             a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lng2 - lng1) / 2) ** 2
             if 2 * 6371.0 * math.asin(math.sqrt(a)) > max_distance:
                 continue
-        profile = candidate
-        break
+        rank = discovery_rank(
+            r[-2],
+            r[-1],
+            getattr(candidate, "last_active", ""),
+            interest_overlap_count(
+                getattr(user, "interests", "[]"),
+                getattr(candidate, "interests", "[]"),
+            ),
+        )
+        ranked_profiles.append((rank, candidate))
+
+    profile = min(ranked_profiles, key=lambda item: item[0])[1] if ranked_profiles else None
 
     if not profile:
         # Social proof: "app khali hai" wali feeling is the #1 churn reason
@@ -1824,42 +1882,107 @@ async def cb_icebreaker(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _start_star_purchase(query, ctx, "icebreaker", target_id)
 
 
+async def cb_chat_purchase(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    _, purchase_type, session_id = query.data.split(":")
+    product = "chat_extend_30m" if purchase_type == "30" else "chat_unlimited"
+    await _start_star_purchase(query, ctx, product, int(session_id))
+
+
 async def cb_icebreaker_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     purchase_id = query.data.split(":", 1)[1]
     telegram_user_id = str(update.effective_user.id)
     from database import get_conn
-    db = get_conn()
-    purchase = db.execute(
-        """SELECT p.status, pay.charge_id FROM star_purchases p
-           JOIN telegram_star_payments pay ON pay.purchase_id=p.purchase_id
-           WHERE p.purchase_id=? AND p.telegram_user_id=? AND p.product='icebreaker'""",
-        (purchase_id, telegram_user_id),
-    ).fetchone()
-    if not purchase or purchase[0] != "awaiting_note":
-        db.close()
+    db = None
+    try:
+        db = get_conn()
+        purchase = db.execute(
+            """SELECT p.status, pay.charge_id FROM star_purchases p
+               JOIN telegram_star_payments pay ON pay.purchase_id=p.purchase_id
+               WHERE p.purchase_id=? AND p.telegram_user_id=? AND p.product='icebreaker'""",
+            (purchase_id, telegram_user_id),
+        ).fetchone()
+    except Exception as e:
+        print(f"[PAYMENT] could not verify refund state for {purchase_id}: {e}")
+        await query.answer(
+            "Couldn't verify the refund state. Please contact Vibely support before retrying.",
+            show_alert=True,
+        )
+        return
+    finally:
+        if db:
+            db.close()
+
+    if not purchase:
         await query.answer("This purchase can no longer be cancelled.", show_alert=True)
         return
-    try:
-        await ctx.bot.refund_star_payment(
-            user_id=int(telegram_user_id),
-            telegram_payment_charge_id=purchase[1],
+    if purchase[0] == "refund_pending":
+        await query.answer(
+            "A refund is already being checked. Please contact Vibely support; don't retry it.",
+            show_alert=True,
         )
+        return
+    if purchase[0] != "awaiting_note":
+        await query.answer("This purchase can no longer be cancelled.", show_alert=True)
+        return
+
+    db = None
+    try:
+        db = get_conn()
+        from routers.payment import claim_star_refund
+        if not claim_star_refund(purchase_id, purchase[1], db):
+            await query.answer(
+                "A refund is already being processed or was recorded. Contact support if it hasn't arrived.",
+                show_alert=True,
+            )
+            return
         db.execute(
-            "UPDATE star_purchases SET status='refunded' "
+            "UPDATE star_purchases SET status='refund_pending' "
             "WHERE purchase_id=? AND status='awaiting_note'",
             (purchase_id,),
         )
         db.commit()
     except Exception as e:
-        print(f"[PAYMENT] icebreaker refund failed for {purchase_id}: {e}")
+        print(f"[PAYMENT] could not record refund request for {purchase_id}: {e}")
         await query.answer(
-            "Refund could not be completed. Please contact Vibely support.",
+            "The refund could not be safely started. Please contact Vibely support; don't retry.",
             show_alert=True,
         )
         return
     finally:
-        db.close()
+        if db:
+            db.close()
+
+    try:
+        await ctx.bot.refund_star_payment(
+            user_id=int(telegram_user_id),
+            telegram_payment_charge_id=purchase[1],
+        )
+    except Exception as e:
+        print(f"[PAYMENT] icebreaker refund failed for {purchase_id}: {e}")
+        await query.answer(
+            "The refund result couldn't be confirmed. Please contact Vibely support; don't retry it.",
+            show_alert=True,
+        )
+        return
+
+    db = None
+    try:
+        db = get_conn()
+        from routers.payment import finish_star_refund
+        finish_star_refund(purchase_id, db)
+    except Exception as e:
+        print(f"[PAYMENT] refunded icebreaker state could not be saved for {purchase_id}: {e}")
+        await query.answer(
+            "Telegram accepted the refund, but the app couldn't save its status. "
+            "Don't retry; please contact Vibely support.",
+            show_alert=True,
+        )
+        return
+    finally:
+        if db:
+            db.close()
     await query.answer("Payment refunded.")
     sent = await query.message.reply_text("✅ Your 20 Stars have been refunded.")
     await _track_bot_message(ctx, sent.message_id)
@@ -1873,6 +1996,10 @@ async def _process_icebreaker_note(update: Update, ctx: ContextTypes.DEFAULT_TYP
         """SELECT purchase_id, target_id, status, note FROM star_purchases
            WHERE telegram_user_id=? AND product='icebreaker'
              AND status IN ('awaiting_note','note_ready')
+             AND NOT EXISTS (
+                 SELECT 1 FROM telegram_star_refunds r
+                 WHERE r.purchase_id=star_purchases.purchase_id
+             )
            ORDER BY rowid DESC LIMIT 1""",
         (telegram_user_id,),
     ).fetchone()
@@ -1914,31 +2041,71 @@ async def _process_icebreaker_note(update: Update, ctx: ContextTypes.DEFAULT_TYP
             (purchase_id,),
         ).fetchone()
         db.close()
-        try:
-            if refund:
-                await ctx.bot.refund_star_payment(
-                    user_id=int(telegram_user_id),
-                    telegram_payment_charge_id=refund[0],
-                )
-                db = get_conn()
-                db.execute(
-                    "UPDATE star_purchases SET status='refunded' WHERE purchase_id=?",
-                    (purchase_id,),
-                )
-                db.commit()
-                db.close()
-                await update.message.reply_text(
-                    "That profile is no longer available. Your 20 Stars have been refunded."
-                )
-            else:
-                await update.message.reply_text(
-                    "That profile is no longer available. Please contact Vibely support for your refund."
-                )
-        except Exception as e:
-            print(f"[PAYMENT] invalid icebreaker refund failed for {purchase_id}: {e}")
-            await update.message.reply_text(
+        if not refund:
+            sent = await update.message.reply_text(
                 "That profile is no longer available. Please contact Vibely support for your refund."
             )
+        else:
+            db = None
+            try:
+                db = get_conn()
+                from routers.payment import claim_star_refund
+                refund_claimed = claim_star_refund(purchase_id, refund[0], db)
+                if refund_claimed:
+                    db.execute(
+                        "UPDATE star_purchases SET status='refund_pending' "
+                        "WHERE purchase_id=? AND status='note_ready'",
+                        (purchase_id,),
+                    )
+                    db.commit()
+            except Exception as e:
+                print(f"[PAYMENT] invalid icebreaker refund could not be claimed for {purchase_id}: {e}")
+                sent = await update.message.reply_text(
+                    "That profile is no longer available. We couldn't safely start the refund. "
+                    "Please contact Vibely support; don't retry it."
+                )
+                await _track_bot_message(ctx, sent.message_id)
+                return True
+            finally:
+                if db:
+                    db.close()
+
+            if not refund_claimed:
+                sent = await update.message.reply_text(
+                    "A refund is already being processed or was recorded. "
+                    "Contact Vibely support if it hasn't arrived."
+                )
+            else:
+                try:
+                    await ctx.bot.refund_star_payment(
+                        user_id=int(telegram_user_id),
+                        telegram_payment_charge_id=refund[0],
+                    )
+                except Exception as e:
+                    print(f"[PAYMENT] invalid icebreaker refund result uncertain for {purchase_id}: {e}")
+                    sent = await update.message.reply_text(
+                        "The refund result couldn't be confirmed. Please contact Vibely support; don't retry it."
+                    )
+                else:
+                    db = None
+                    try:
+                        db = get_conn()
+                        from routers.payment import finish_star_refund
+                        finish_star_refund(purchase_id, db)
+                    except Exception as e:
+                        print(f"[PAYMENT] invalid icebreaker refund state save failed for {purchase_id}: {e}")
+                        sent = await update.message.reply_text(
+                            "Telegram accepted the refund, but the app couldn't save its status. "
+                            "Don't retry; please contact Vibely support."
+                        )
+                    else:
+                        sent = await update.message.reply_text(
+                            "That profile is no longer available. Your 20 Stars have been refunded."
+                        )
+                    finally:
+                        if db:
+                            db.close()
+        await _track_bot_message(ctx, sent.message_id)
         return True
     db.close()
 
@@ -2588,8 +2755,11 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         handle_successful_payment,
         normalize_legacy_premium_payment,
     )
-    db = get_conn()
+    db = None
+    purchase = None
+    already_recorded = False
     try:
+        db = get_conn()
         payload = payment.invoice_payload or ""
         if payload.startswith("premium:"):
             payload = normalize_legacy_premium_payment(
@@ -2608,10 +2778,78 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             payment.total_amount,
             db,
         )
+        if not purchase:
+            row = db.execute(
+                "SELECT telegram_user_id FROM telegram_star_payments WHERE charge_id=?",
+                (payment.telegram_payment_charge_id,),
+            ).fetchone()
+            already_recorded = bool(row and row[0] == tg_id)
+    except Exception as e:
+        print(f"[PAYMENT] could not process successful payment from {tg_id}: {e}")
+        sent = await update.message.reply_text(
+            "Telegram confirmed your payment, but Vibely couldn't finish verifying it. "
+            "Please don't pay again; contact Vibely support if it isn't activated shortly."
+        )
+        await _track_bot_message(ctx, sent.message_id)
+        return
     finally:
-        db.close()
+        if db:
+            db.close()
     if not purchase:
-        print(f"[PAYMENT] ignored invalid, duplicate, or untracked payment from {tg_id}")
+        if already_recorded:
+            message = (
+                "This payment was already recorded. It won't be applied a second time; "
+                "you don't need to pay again."
+            )
+        else:
+            print(f"[PAYMENT] ignored invalid or untracked payment from {tg_id}")
+            message = (
+                "We couldn't verify this payment. Please don't pay again; "
+                "contact Vibely support so we can check it."
+            )
+        sent = await update.message.reply_text(message)
+        await _track_bot_message(ctx, sent.message_id)
+        return
+
+    if purchase["status"] == "refund_pending":
+        if not purchase.get("refund_claimed"):
+            sent = await update.message.reply_text(
+                "Your payment was received, but a refund is already being handled. "
+                "Please contact Vibely support; don't pay again."
+            )
+            await _track_bot_message(ctx, sent.message_id)
+            return
+        try:
+            await ctx.bot.refund_star_payment(
+                user_id=update.effective_user.id,
+                telegram_payment_charge_id=payment.telegram_payment_charge_id,
+            )
+        except Exception as e:
+            print(f"[PAYMENT] unavailable chat refund result uncertain: {e}")
+            sent = await update.message.reply_text(
+                "The chat wasn't available and the refund result couldn't be confirmed. "
+                "Please contact Vibely support; don't retry the payment."
+            )
+        else:
+            db = None
+            try:
+                db = get_conn()
+                from routers.payment import finish_star_refund
+                finish_star_refund(purchase["purchase_id"], db)
+            except Exception as e:
+                print(f"[PAYMENT] unavailable chat refund state save failed: {e}")
+                sent = await update.message.reply_text(
+                    "The chat wasn't available. Telegram accepted the refund, but the app "
+                    "couldn't save it. Please contact Vibely support; don't retry."
+                )
+            else:
+                sent = await update.message.reply_text(
+                    "That chat is no longer available. Your Stars have been refunded."
+                )
+            finally:
+                if db:
+                    db.close()
+        await _track_bot_message(ctx, sent.message_id)
         return
 
     await _cleanup_chat(ctx, update.effective_chat.id)
@@ -2630,6 +2868,36 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"⚡ Your 30-minute Boost is active until {purchase['boost_expires_at']}."
         )
         await _track_bot_message(ctx, sent.message_id)
+    elif product == "chat_extend_30m":
+        sent = await update.message.reply_text(
+            f"⏳ Your shared chat has 30 more minutes, until {purchase['chat_expires_at']}."
+        )
+        await _track_bot_message(ctx, sent.message_id)
+        partner_ids = purchase.get("chat_members", ())
+        for partner_id in partner_ids:
+            if partner_id and str(partner_id) != tg_id:
+                try:
+                    await ctx.bot.send_message(
+                        chat_id=partner_id,
+                        text="⏳ Your match extended the shared chat by 30 minutes.",
+                    )
+                except Exception as e:
+                    print(f"[CHAT EXTEND] partner notification failed: {e}")
+    elif product == "chat_unlimited":
+        sent = await update.message.reply_text(
+            "♾️ Unlimited chat is now unlocked for this match."
+        )
+        await _track_bot_message(ctx, sent.message_id)
+        partner_ids = purchase.get("chat_members", ())
+        for partner_id in partner_ids:
+            if partner_id and str(partner_id) != tg_id:
+                try:
+                    await ctx.bot.send_message(
+                        chat_id=partner_id,
+                        text="♾️ Your match unlocked unlimited chat for this match.",
+                    )
+                except Exception as e:
+                    print(f"[CHAT EXTEND] partner notification failed: {e}")
     elif product == "reveal_like":
         from database import USER_COLS, row_to_user
         db = get_conn()
@@ -2661,41 +2929,79 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ):
             await _send_liker_profile(ctx.bot, update.effective_chat.id, target, ctx)
         else:
-            db = get_conn()
-            charge = db.execute(
-                "SELECT charge_id FROM telegram_star_payments WHERE purchase_id=?",
-                (purchase["purchase_id"],),
-            ).fetchone()
-            db.close()
+            purchase_id = purchase["purchase_id"]
+            db = None
             try:
+                db = get_conn()
+                charge = db.execute(
+                    "SELECT charge_id FROM telegram_star_payments WHERE purchase_id=?",
+                    (purchase_id,),
+                ).fetchone()
                 if charge:
+                    from routers.payment import claim_star_refund
+                    claimed = claim_star_refund(purchase_id, charge[0], db)
+                    if claimed:
+                        db.execute(
+                            "UPDATE star_purchases SET status='refund_pending' "
+                            "WHERE purchase_id=? AND status='completed'",
+                            (purchase_id,),
+                        )
+                        db.execute(
+                            "DELETE FROM unlocked_likes WHERE purchase_id=?",
+                            (purchase_id,),
+                        )
+                        db.commit()
+            except Exception as e:
+                print(f"[PAYMENT] reveal refund could not be safely started for {purchase_id}: {e}")
+                sent = await update.message.reply_text(
+                    "That profile is unavailable. We couldn't safely start its refund. "
+                    "Please contact Vibely support; don't retry the purchase."
+                )
+                await _track_bot_message(ctx, sent.message_id)
+                return
+            finally:
+                if db:
+                    db.close()
+
+            if not charge:
+                sent = await update.message.reply_text(
+                    "That profile is unavailable. Please contact Vibely support about your payment."
+                )
+            elif not claimed:
+                sent = await update.message.reply_text(
+                    "A refund is already being processed or was recorded. "
+                    "Contact support if it hasn't arrived."
+                )
+            else:
+                try:
                     await ctx.bot.refund_star_payment(
                         user_id=update.effective_user.id,
                         telegram_payment_charge_id=charge[0],
                     )
-                    db = get_conn()
-                    db.execute(
-                        "DELETE FROM unlocked_likes WHERE purchase_id=?",
-                        (purchase["purchase_id"],),
-                    )
-                    db.execute(
-                        "UPDATE star_purchases SET status='refunded' WHERE purchase_id=?",
-                        (purchase["purchase_id"],),
-                    )
-                    db.commit()
-                    db.close()
+                except Exception as e:
+                    print(f"[PAYMENT] reveal refund result uncertain for {purchase_id}: {e}")
                     sent = await update.message.reply_text(
-                        "That profile is no longer available. Your 15 Stars have been refunded."
+                        "The refund result couldn't be confirmed. Please contact Vibely support; don't retry it."
                     )
                 else:
-                    sent = await update.message.reply_text(
-                        "That profile is no longer available. Please contact Vibely support."
-                    )
-            except Exception as e:
-                print(f"[PAYMENT] reveal refund failed for {purchase['purchase_id']}: {e}")
-                sent = await update.message.reply_text(
-                    "That profile is no longer available. Please contact Vibely support for help."
-                )
+                    db = None
+                    try:
+                        db = get_conn()
+                        from routers.payment import finish_star_refund
+                        finish_star_refund(purchase_id, db)
+                    except Exception as e:
+                        print(f"[PAYMENT] reveal refund state save failed for {purchase_id}: {e}")
+                        sent = await update.message.reply_text(
+                            "Telegram accepted the refund, but the app couldn't save its status. "
+                            "Don't retry; please contact Vibely support."
+                        )
+                    else:
+                        sent = await update.message.reply_text(
+                            "That profile is no longer available. Your 15 Stars have been refunded."
+                        )
+                    finally:
+                        if db:
+                            db.close()
             await _track_bot_message(ctx, sent.message_id)
     elif product == "rewind_last":
         user = _get_user(tg_id)

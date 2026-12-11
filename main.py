@@ -68,20 +68,23 @@ async def lifespan(app: FastAPI):
             from telegram import BotCommand
             await bot_app.bot.set_my_commands([
                 BotCommand("start", "Create or update profile"),
+                BotCommand("cancel", "Cancel profile setup"),
                 BotCommand("browse", "Browse & swipe profiles"),
                 BotCommand("matches", "See your matches"),
                 BotCommand("profile", "View your profile"),
                 BotCommand("stats", "Your activity stats"),
                 BotCommand("premium", "Upgrade to Premium"),
-                BotCommand("likes", "See who liked you (Premium)"),
+                BotCommand("likes", "See your likes"),
                 BotCommand("mystery", "Mystery Mode (Premium)"),
                 BotCommand("share", "Invite friends"),
                 BotCommand("language", "Change language"),
-                BotCommand("boost", "Boost your profile (Premium)"),
+                BotCommand("boost", "Boost with Stars or Premium"),
                 BotCommand("block", "Block a user"),
                 BotCommand("filters", "Set age/distance filters"),
                 BotCommand("editprofile", "Edit your profile"),
                 BotCommand("delete", "Delete your account"),
+                BotCommand("confirmdelete", "Confirm account deletion"),
+                BotCommand("about", "About Vibely"),
                 BotCommand("help", "Show all commands"),
             ])
         except Exception as e:
@@ -133,6 +136,7 @@ async def lifespan(app: FastAPI):
 
     scheduler = AsyncIOScheduler()
     scheduler.add_job(_cleanup_chats, "interval", minutes=1, misfire_grace_time=120, max_instances=1)
+    scheduler.add_job(_notify_chat_extensions, "interval", minutes=1, misfire_grace_time=120, max_instances=1)
     scheduler.add_job(_notify_missed_chats, "interval", minutes=1, misfire_grace_time=120, max_instances=1)
     scheduler.add_job(_expire_premium, "interval", hours=1, misfire_grace_time=600, max_instances=1)
     scheduler.start()
@@ -167,6 +171,19 @@ async def _notify_missed_chats():
         db.close()
     except Exception as e:
         print(f"[SCHEDULER] notify_missed_chats error: {e}")
+
+
+async def _notify_chat_extensions():
+    db = None
+    try:
+        from routers.chat import notify_expiring_sessions
+        db = get_conn()
+        await notify_expiring_sessions(db)
+    except Exception as e:
+        print(f"[SCHEDULER] notify_chat_extensions error: {e}")
+    finally:
+        if db:
+            db.close()
 
 
 async def _expire_premium():
@@ -410,226 +427,216 @@ _PROFILE_PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__NAME__ — Vibely</title>
 <meta property="og:title" content="__NAME__ on Vibely">
-<meta name="theme-color" content="#a747ff">
+<meta name="theme-color" content="#100b19">
 <link rel="icon" href="/favicon.ico">
 <style>
-/* Reset + base */
-* {margin:0;padding:0;box-sizing:border-box}
-
-/* Body + center layout */
+* {box-sizing:border-box}
+html {min-height:100%;background:#100b19}
 body {
     min-height:100vh;
-    background:linear-gradient(160deg,#1a0b2e,#2d1b4e 50%,#4a1942);
-    font-family:-apple-system,'Segoe UI',Roboto,sans-serif;
-    color:#fff;
-    padding:20px;
+    margin:0;
+    padding:34px 20px;
+    color:#fbf7ff;
+    font-family:"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    line-height:1.6;
+    background:
+        radial-gradient(ellipse at 12% 0%,rgba(176,75,255,.18),transparent 34%),
+        radial-gradient(ellipse at 92% 18%,rgba(255,86,157,.12),transparent 28%),
+        linear-gradient(180deg,#100b19 0%,#0e0a16 100%);
+}
+a {color:inherit;text-decoration:none}
+a:focus-visible {outline:3px solid #f079c8;outline-offset:4px}
+.page-shell {width:min(100%,980px);margin:0 auto}
+.topbar {
     display:flex;
     align-items:center;
-    justify-content:center;
-    padding-top:40px;
-    padding-bottom:40px;
+    justify-content:space-between;
+    gap:16px;
+    margin:0 0 22px;
 }
-
-/* Card with enhanced shadow and border */
-.card {
-    max-width:430px;
-    width:100%;
-    background:rgba(255,255,255,.07);
-    backdrop-filter:blur(12px);
-    border:1px solid rgba(255,255,255,.18);
-    border-radius:28px;
+.brand {display:inline-flex;align-items:center;gap:10px;font-size:1.1rem;font-weight:750;letter-spacing:-.04em}
+.brand img {width:34px;height:34px;border-radius:10px}
+.page-label {color:#b8acc8;font-size:.73rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase}
+.profile-card {
+    display:grid;
+    grid-template-columns:minmax(0,.92fr) minmax(0,1.08fr);
     overflow:hidden;
-    margin-top:24px;
-    margin-bottom:24px;
-    box-shadow:0 20px 60px rgba(0,0,0,.45), inset 0 0 0 1px rgba(255,255,255,.12);
+    border:1px solid rgba(238,222,255,.14);
+    border-radius:30px;
+    background:rgba(24,17,36,.86);
+    box-shadow:0 28px 72px rgba(2,0,10,.42);
+    animation:rise-in .45s ease-out both;
 }
-
-/* Photo area with better mystery mode */
-.photo {
-    width:100%;
-    aspect-ratio:4/5;
-    object-fit:cover;
-    display:block;
-    background:#241238;
-    transition:transform .3s ease;
+.visual {position:relative;min-height:660px;overflow:hidden;background:#21152e}
+.visual::after {
+    position:absolute;
+    inset:40% 0 0;
+    background:linear-gradient(180deg,transparent,rgba(13,9,20,.48));
+    content:"";
+    pointer-events:none;
 }
-.card:hover .photo {transform:scale(1.02)}
-
+.photo {position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .nophoto {
-    width:100%;
-    aspect-ratio:4/5;
+    position:absolute;
+    inset:0;
     display:flex;
+    flex-direction:column;
     align-items:center;
     justify-content:center;
-    font-size:80px;
-    background:linear-gradient(160deg,#3b1d5e,#57264b);
-    border-bottom:1px solid rgba(255,255,255,.08);
-    position:relative;
-}
-
-/* Profile content */
-.pad {
-    padding:28px 24px;
-    position:relative;
-}
-
-/* Name + age */
-h1 {
-    font-size:26px;
-    font-weight:700;
-    display:flex;
-    align-items:center;
     gap:10px;
-    flex-wrap:wrap;
-    margin-bottom:14px;
+    color:#ded3ec;
+    font-size:.9rem;
+    background:
+        radial-gradient(circle at 50% 42%,rgba(229,139,255,.2),transparent 28%),
+        linear-gradient(145deg,#241831,#392044 58%,#23162e);
 }
-.age {
-    font-weight:400;
-    opacity:.85;
-    font-size:20px;
-    color:#f8bbd0;
-}
-
-/* Badges with hover effect */
-.badges {
-    display:flex;
-    gap:10px;
-    flex-wrap:wrap;
-    margin-bottom:18px;
-}
-.badge {
-    font-size:12px;
-    background:rgba(255,255,255,.14);
-    border:1px solid rgba(255,255,255,.25);
+.nophoto::before {color:#f079c8;font-size:5rem;line-height:1;content:"✦"}
+.visual-label {
+    position:absolute;
+    z-index:1;
+    bottom:22px;
+    left:24px;
+    padding:8px 12px;
+    border:1px solid rgba(255,255,255,.2);
     border-radius:999px;
-    padding:7px 14px;
     color:#fff;
-    font-weight:600;
-    transition:all .2s ease;
-    cursor:default;
+    background:rgba(16,11,25,.6);
+    backdrop-filter:blur(12px);
+    font-size:.75rem;
+    font-weight:650;
 }
-.badge:hover {
-    background:rgba(255,255,255,.22);
-    transform:translateY(-2px);
-}
-
-/* Meta info (city, gender, looking_for) */
-.meta {
-    margin-top:14px;
-    font-size:15px;
-    color:#e8d9ff;
-    line-height:1.7;
-    display:flex;
-    flex-wrap:wrap;
-    gap:10px 16px;
-}
-
-/* Bio section with better styling */
-.bio {
-    margin-top:18px;
-    font-size:16px;
-    line-height:1.7;
-    color:#f3eaff;
-    background:linear-gradient(135deg, rgba(0,0,0,.28), rgba(255,255,255,.06));
-    border-radius:18px;
-    padding:18px 20px;
-    white-space:pre-wrap;
-    border:1px solid rgba(255,255,255,.12);
-    position:relative;
-    box-shadow:inset 0 2px 8px rgba(0,0,0,.3);
-}
-
-/* Tags with hover */
-.tags {
-    display:flex;
-    gap:10px;
-    flex-wrap:wrap;
-    margin-top:18px;
-}
-.tag {
-    font-size:13px;
-    background:linear-gradient(90deg, rgba(255,77,109,.22), rgba(255,135,180,.15));
-    border:1px solid rgba(255,77,109,.35);
-    padding:8px 16px;
-    border-radius:999px;
-    color:#ffd6df;
-    font-weight:600;
-    transition:all .2s ease;
-    cursor:pointer;
-}
-.tag:hover {
-    background:rgba(255,77,109,.35);
-    transform:translateY(-1px);
-    box-shadow:0 4px 12px rgba(255,77,109,.25);
-}
-
-/* Footer with gradient */
-.ft {
-    text-align:center;
-    font-size:12px;
-    color:#b9a7d9;
-    padding:16px 14px;
-    background:rgba(0,0,0,.35);
-    border-top:1px solid rgba(255,255,255,.12);
-    backdrop-filter:blur(8px);
-}
-
-/* Mobile optimization */
-@media (max-width:480px) {
-    body {padding:12px;}
-    .card {border-radius:24px;}
-    h1 {font-size:24px;}
-    .bio {font-size:15px; padding:16px 18px;}
-}
-
-/* Subtle animations */
-@keyframes fadeInUp {
-    from {opacity:0;transform:translateY(20px)}
-    to {opacity:1;transform:translateY(0)}
-}
-.card {
-    animation:fadeInUp .4s ease-out .1s both;
-}
-
-/* Edit profile button — only visible to the profile owner */
-.edit-btn {
+.profile-content {align-self:center;padding:clamp(28px,5vw,58px)}
+.eyebrow {
     display:inline-flex;
     align-items:center;
     gap:8px;
-    margin-top:18px;
-    padding:12px 24px;
+    margin-bottom:20px;
+    color:#e58bff;
+    font-size:.72rem;
+    font-weight:750;
+    letter-spacing:.14em;
+    text-transform:uppercase;
+}
+.eyebrow::before {width:7px;height:7px;border-radius:50%;background:#f079c8;content:""}
+h1 {
+    display:flex;
+    align-items:baseline;
+    flex-wrap:wrap;
+    gap:8px 12px;
+    margin:0;
+    font-size:clamp(2rem,4vw,3rem);
+    line-height:1.08;
+    letter-spacing:-.055em;
+    overflow-wrap:anywhere;
+}
+.age {color:#e58bff;font-size:.68em;font-weight:500;letter-spacing:-.02em}
+.badges {display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+.badge {
+    padding:6px 11px;
+    border:1px solid rgba(229,139,255,.24);
     border-radius:999px;
-    font-size:14px;
-    font-weight:700;
+    color:#f2dfff;
+    background:rgba(190,91,255,.1);
+    font-size:.75rem;
+    font-weight:650;
+}
+.meta {
+    margin-top:20px;
+    color:#ded3ec;
+    font-size:.92rem;
+    line-height:1.8;
+}
+.bio-block,.interests-block {margin-top:30px}
+.bio-block h2,.interests-block h2 {margin:0 0 10px;color:#b8acc8;font-size:.72rem;letter-spacing:.13em;text-transform:uppercase}
+.bio {
+    color:#f3eaff;
+    font-size:1rem;
+    line-height:1.8;
+    white-space:pre-wrap;
+    overflow-wrap:anywhere;
+}
+.tags {display:flex;flex-wrap:wrap;gap:9px}
+.tag {
+    padding:7px 12px;
+    border:1px solid rgba(229,139,255,.22);
+    border-radius:999px;
+    color:#f5dcff;
+    background:rgba(190,91,255,.09);
+    font-size:.82rem;
+    font-weight:600;
+}
+.actions {margin-top:32px}
+.actions:empty {display:none}
+.button {
+    display:inline-flex;
+    min-height:48px;
+    align-items:center;
+    justify-content:center;
+    gap:9px;
+    padding:0 20px;
+    border:1px solid transparent;
+    border-radius:999px;
     color:#fff;
-    background:linear-gradient(135deg, #ff4d6d, #c9184a);
-    border:none;
-    cursor:pointer;
-    text-decoration:none;
-    transition:all .25s ease;
-    box-shadow:0 6px 20px rgba(255,77,109,.4);
-    letter-spacing:.3px;
+    background:linear-gradient(120deg,#f079c8,#ba68ff 55%,#8a73ff);
+    box-shadow:0 14px 32px rgba(172,80,255,.22);
+    font-size:.9rem;
+    font-weight:700;
+    transition:transform .2s ease,box-shadow .2s ease;
 }
-.edit-btn:hover {
-    transform:translateY(-2px) scale(1.03);
-    box-shadow:0 10px 28px rgba(255,77,109,.55);
+.button:hover {transform:translateY(-2px);box-shadow:0 18px 36px rgba(172,80,255,.3)}
+.page-footer {
+    display:flex;
+    justify-content:space-between;
+    gap:14px;
+    margin:18px 4px 0;
+    color:#9588a6;
+    font-size:.78rem;
 }
-.edit-btn:active {transform:translateY(0) scale(.98)}
-.edit-btn svg {width:16px;height:16px;fill:currentColor}
+.page-footer a {color:#ded3ec}
+@keyframes rise-in {from {opacity:0;transform:translateY(12px)}to {opacity:1;transform:translateY(0)}}
+@media (max-width:720px) {
+    body {padding:18px 12px 24px}
+    .topbar {margin:0 4px 14px}
+    .profile-card {grid-template-columns:1fr;border-radius:24px}
+    .visual {min-height:0;aspect-ratio:1/1.08}
+    .profile-content {padding:28px 24px 32px}
+    .page-footer {padding:0 4px;flex-direction:column}
+}
+@media (prefers-reduced-motion:reduce) {
+    *,*::before,*::after {scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}
+}
 </style>
 </head>
-<body><div class="card">
-__PHOTO__
-<div class="pad">
-<h1>__NAME__ <span class="age">__AGE__</span></h1>
-<div class="badges">__BADGES__</div>
-<div class="meta">__META__</div>
-__BIO__
-__TAGS__
-__BUTTON__
+<body>
+<div class="page-shell">
+    <header class="topbar">
+        <a class="brand" href="/" aria-label="Vibely home">
+            <img src="/static/img/vibely-mark.svg" alt="">
+            <span>Vibely</span>
+        </a>
+        <span class="page-label">A profile worth knowing</span>
+    </header>
+    <main class="profile-card">
+        <div class="visual">
+            __PHOTO__
+            <span class="visual-label">A little more about them</span>
+        </div>
+        <section class="profile-content" aria-label="Profile details">
+            <div class="eyebrow">Meet your people</div>
+            <h1>__NAME__ <span class="age">__AGE__</span></h1>
+            <div class="badges">__BADGES__</div>
+            <div class="meta">__META__</div>
+            __BIO__
+            __TAGS__
+            <div class="actions">__BUTTON__</div>
+        </section>
+    </main>
+    <footer class="page-footer">
+        <span>Vibely · Good people. Better connections.</span>
+        <a href="/profile-setup">Make your own profile ↗</a>
+    </footer>
 </div>
-<div class="ft">Vibely — meet your people, at your pace.</div>
-</div></body></html>"""
+</body></html>"""
 
 
 @app.get("/p/{target_id}")
@@ -705,17 +712,22 @@ async def profile_page(target_id: int, v: int = 0, e: int = 0, t: str = ""):
     except Exception:
         interests = []
     tags_html = (
-        '<div class="tags">' + "".join(f'<span class="tag">#{esc(i)}</span>' for i in interests) + "</div>"
+        '<section class="interests-block"><h2>Interests</h2><div class="tags">'
+        + "".join(f'<span class="tag">#{esc(i)}</span>' for i in interests)
+        + "</div></section>"
         if interests else ""
     )
     bio = getattr(u, "bio", "") or ""
-    bio_html = f'<div class="bio">{esc(bio)}</div>' if bio else ""
+    bio_html = (
+        f'<section class="bio-block"><h2>About</h2><div class="bio">{esc(bio)}</div></section>'
+        if bio else ""
+    )
 
     name = esc(u.name or "Someone")
     _bu = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
     edit_href = f"https://t.me/{_bu}?start=editprofile" if _bu else ""
     button_html = (
-        f'<a class="edit-btn" href="{edit_href}" target="_blank">Edit profile</a>'
+        f'<a class="button" href="{edit_href}" target="_blank" rel="noopener noreferrer">Edit my profile ↗</a>'
         if (v == target_id and edit_href) else ""
     )
     page = (

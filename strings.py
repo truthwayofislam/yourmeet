@@ -532,6 +532,14 @@ NEW_STRINGS = {
         "zh": "🎉 <b>3 位朋友通过你的链接加入了！</b>\n\n👑 <b>你的免费高级版已激活！</b>\n✨ {days} — 有效期至 {date}\n\n尽情享受无限滑动、超级喜欢和聊天吧！ 🚀",
         "it": "🎉 <b>3 amici sono entrati con il tuo link!</b>\n\n👑 <b>Il tuo Premium GRATIS è ora ATTIVATO!</b>\n✨ {days} — attivo fino al {date}\n\nGoditi like illimitati, super like e chat! 🚀",
     },
+    "chat_ending_soon": {
+        "en": "⏳ <b>About one minute left</b> in your chat. Either of you can extend it for 30 minutes or unlock unlimited time for this match below.",
+        "hi": "⏳ आपकी चैट में लगभग <b>एक मिनट बाकी है</b>। आप दोनों में से कोई भी नीचे से 30 मिनट बढ़ा सकता है या इस मैच के लिए अनलिमिटेड समय ले सकता है।",
+    },
+    "chat_ended_offer": {
+        "en": "⏰ <b>Your 5-minute chat has ended.</b>\n\nEither of you can extend the shared chat for 30 minutes or unlock unlimited time for this match below.",
+        "hi": "⏰ <b>आपकी 5 मिनट की चैट समाप्त हो गई।</b>\n\nआप दोनों में से कोई भी नीचे से साझा चैट को 30 मिनट बढ़ा सकता है या इस मैच के लिए अनलिमिटेड समय ले सकता है।",
+    },
     "chat_missed": {
         "en": "😔 <b>You missed a chat!</b>\n\nYour match was waiting but the chat window closed.\n\n👑 Upgrade to Premium for unlimited chat time so you never miss a connection!",
         "hi": "😔 <b>आपकी चैट छूट गई!</b>\n\nआपका मैच इंतज़ार कर रहा था पर चैट विंडो बंद हो गई।\n\n👑 प्रीमियम लें और अनलिमिटेड चैट का समय पाएँ — कोई कनेक्शन मिस न हो!",

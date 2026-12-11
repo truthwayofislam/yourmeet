@@ -5,7 +5,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
-from database import get_conn
+from database import DuplicateError, get_conn
 from routers.auth import get_current_user
 
 router = APIRouter()
@@ -45,6 +45,16 @@ STAR_PRODUCTS = {
         "stars": 20,
         "title": "Super Like + Note",
         "desc": "Send a Super Like with a note of up to 100 characters",
+    },
+    "chat_extend_30m": {
+        "stars": 15,
+        "title": "Extend Matched Chat — 30 Minutes",
+        "desc": "Add 30 minutes to your shared chat with this match",
+    },
+    "chat_unlimited": {
+        "stars": 40,
+        "title": "Unlimited Chat With This Match",
+        "desc": "Unlock unlimited chat time for this match",
     },
 }
 
@@ -109,6 +119,27 @@ def normalize_legacy_premium_payment(
 
 
 def _target_is_available(db, user_id, product, target_id):
+    if product in ("chat_extend_30m", "chat_unlimited"):
+        if not target_id:
+            return False
+        session = db.execute(
+            """SELECT user1_id,user2_id,is_premium_chat,is_active,expires_at
+               FROM chat_sessions WHERE id=? AND (user1_id=? OR user2_id=?)""",
+            (target_id, user_id, user_id),
+        ).fetchone()
+        if not session or session[2]:
+            return False
+        if not session[3] and (
+            not session[4] or session[4] > datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        ):
+            return False
+        match = db.execute(
+            """SELECT 1 FROM matches
+               WHERE (user1_id=? AND user2_id=?) OR (user1_id=? AND user2_id=?)""",
+            (session[0], session[1], session[1], session[0]),
+        ).fetchone()
+        return bool(match)
+
     if product in ("reveal_like", "icebreaker", "rewind_last") and not target_id:
         return False
     if product not in ("reveal_like", "icebreaker", "rewind_last"):
@@ -310,6 +341,140 @@ def activate_boost(user_id, db, purchase_id=None):
     return expires_at
 
 
+def activate_chat_purchase(purchase, db):
+    product = purchase["product"]
+    session_id = purchase["target_id"]
+    grant = db.execute(
+        "SELECT session_id,product,expires_at FROM chat_purchase_grants WHERE purchase_id=?",
+        (purchase["purchase_id"],),
+    ).fetchone()
+    session = db.execute(
+        """SELECT user1_id,user2_id,user1_tg_id,user2_tg_id,
+                  is_premium_chat,expires_at
+           FROM chat_sessions WHERE id=? AND (user1_id=? OR user2_id=?)""",
+        (session_id, purchase["user_id"], purchase["user_id"]),
+    ).fetchone()
+    if not session:
+        return False, None
+    matched = db.execute(
+        """SELECT 1 FROM matches
+           WHERE (user1_id=? AND user2_id=?) OR (user1_id=? AND user2_id=?)""",
+        (session[0], session[1], session[1], session[0]),
+    ).fetchone()
+    if not matched:
+        return False, None
+    purchase["chat_members"] = (session[2], session[3])
+
+    if grant:
+        if grant[0] != session_id or grant[1] != product:
+            return False, None
+        if product == "chat_extend_30m":
+            if session[4]:
+                return False, None
+            expires_at = grant[2]
+            db.execute(
+                """UPDATE chat_sessions
+                   SET is_active=CASE WHEN ? > datetime('now') THEN 1 ELSE is_active END,
+                       expires_at=CASE WHEN expires_at > ? THEN expires_at ELSE ? END,
+                       extension_notified=0
+                   WHERE id=?""",
+                (expires_at, expires_at, expires_at, session_id),
+            )
+            return True, expires_at
+        db.execute(
+            """UPDATE chat_sessions
+               SET is_active=1, is_premium_chat=1, expires_at=NULL,
+                   extension_notified=0
+               WHERE id=?""",
+            (session_id,),
+        )
+        return True, None
+
+    if not _target_is_available(db, purchase["user_id"], product, session_id):
+        return False, None
+
+    if product == "chat_extend_30m":
+        now = datetime.utcnow()
+        base = now
+        if session[5]:
+            try:
+                current_expiry = datetime.strptime(session[5], "%Y-%m-%d %H:%M:%S")
+                if current_expiry > base:
+                    base = current_expiry
+            except ValueError:
+                pass
+        expires_at = (base + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+        db.execute(
+            """INSERT OR IGNORE INTO chat_purchase_grants
+               (purchase_id,session_id,product,expires_at) VALUES (?,?,?,?)""",
+            (purchase["purchase_id"], session_id, product, expires_at),
+        )
+        grant = db.execute(
+            "SELECT session_id,product,expires_at FROM chat_purchase_grants WHERE purchase_id=?",
+            (purchase["purchase_id"],),
+        ).fetchone()
+        if not grant:
+            return False, None
+        expires_at = grant[2]
+        db.execute(
+            """UPDATE chat_sessions
+               SET is_active=1, expires_at=CASE
+                   WHEN expires_at > ? THEN expires_at ELSE ? END,
+                   extension_notified=0
+               WHERE id=?""",
+            (expires_at, expires_at, session_id),
+        )
+        return True, expires_at
+
+    db.execute(
+        """INSERT OR IGNORE INTO chat_purchase_grants
+           (purchase_id,session_id,product,expires_at) VALUES (?,?,?,'')""",
+        (purchase["purchase_id"], session_id, product),
+    )
+    grant = db.execute(
+        "SELECT session_id,product FROM chat_purchase_grants WHERE purchase_id=?",
+        (purchase["purchase_id"],),
+    ).fetchone()
+    if not grant or grant[0] != session_id or grant[1] != product:
+        return False, None
+    db.execute(
+        """UPDATE chat_sessions
+           SET is_active=1, is_premium_chat=1, expires_at=NULL,
+               extension_notified=0
+           WHERE id=?""",
+        (session_id,),
+    )
+    return True, None
+
+
+def claim_star_refund(purchase_id, charge_id, db):
+    """Claim a refund once; an uncertain API result must not trigger a retry."""
+    try:
+        db.execute(
+            "INSERT INTO telegram_star_refunds (purchase_id,charge_id,status) "
+            "VALUES (?,?,'pending')",
+            (purchase_id, charge_id),
+        )
+    except DuplicateError:
+        return False
+    db.commit()
+    return True
+
+
+def finish_star_refund(purchase_id, db):
+    db.execute(
+        "UPDATE telegram_star_refunds SET status='refunded' "
+        "WHERE purchase_id=? AND status='pending'",
+        (purchase_id,),
+    )
+    db.execute(
+        "UPDATE star_purchases SET status='refunded' "
+        "WHERE purchase_id=? AND status='refund_pending'",
+        (purchase_id,),
+    )
+    db.commit()
+
+
 def _grant_premium(purchase, db):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     existing = db.execute(
@@ -369,6 +534,11 @@ def handle_successful_payment(
         or purchase["status"] not in ("pending", "awaiting_note")
     ):
         return None
+    if purchase["product"] == "icebreaker" and db.execute(
+        "SELECT 1 FROM telegram_star_refunds WHERE purchase_id=?",
+        (purchase["purchase_id"],),
+    ).fetchone():
+        return None
 
     old_charge = db.execute(
         "SELECT purchase_id, telegram_user_id, amount_stars, currency "
@@ -400,6 +570,7 @@ def handle_successful_payment(
     )
 
     if purchase["status"] == "pending":
+        refund_pending = False
         if purchase["product"].startswith("premium_"):
             premium_until = _grant_premium(purchase, db)
             purchase["premium_until"] = premium_until
@@ -418,6 +589,18 @@ def handle_successful_payment(
                 "DELETE FROM skips WHERE user_id=? AND skipped_id=?",
                 (purchase["user_id"], purchase["target_id"]),
             )
+        elif purchase["product"] in ("chat_extend_30m", "chat_unlimited"):
+            activated, purchase["chat_expires_at"] = activate_chat_purchase(purchase, db)
+            if not activated:
+                db.execute(
+                    "UPDATE star_purchases SET status='refund_pending', "
+                    "paid_at=datetime('now') WHERE purchase_id=? AND status='pending'",
+                    (purchase["purchase_id"],),
+                )
+                purchase["refund_claimed"] = claim_star_refund(
+                    purchase["purchase_id"], charge_id, db
+                )
+                refund_pending = True
         elif purchase["product"] == "icebreaker":
             db.execute(
                 "UPDATE star_purchases SET status='awaiting_note', "
@@ -425,7 +608,7 @@ def handle_successful_payment(
                 (purchase["purchase_id"],),
             )
 
-        if purchase["product"] != "icebreaker":
+        if purchase["product"] != "icebreaker" and not refund_pending:
             db.execute(
                 "UPDATE star_purchases SET status='completed', "
                 "paid_at=CASE WHEN paid_at='' THEN datetime('now') ELSE paid_at END "
@@ -433,7 +616,9 @@ def handle_successful_payment(
                 (purchase["purchase_id"],),
             )
         else:
-            purchase["status"] = "awaiting_note"
+            purchase["status"] = (
+                "refund_pending" if refund_pending else "awaiting_note"
+            )
     db.commit()
 
     if purchase["product"].startswith("premium_") and "premium_until" not in purchase:
@@ -443,7 +628,7 @@ def handle_successful_payment(
         ).fetchone()
         if row:
             purchase["premium_until"] = row[0]
-    if purchase["product"] != "icebreaker":
+    if purchase["product"] != "icebreaker" and purchase["status"] != "refund_pending":
         purchase["status"] = "completed"
     return purchase
 

@@ -6,7 +6,14 @@ import httpx
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
 from database import get_db, row_to_user, USER_COLS, log_audit
-from matching import GENDER_CODES, PREFERENCE_CODES, is_compatible
+from matching import (
+    GENDER_CODES,
+    PREFERENCE_CODES,
+    candidate_accepts_age,
+    discovery_rank,
+    interest_overlap_count,
+    is_compatible,
+)
 from product import TERMS_VERSION
 from routers.auth import get_current_user
 import ratelimit
@@ -91,6 +98,12 @@ def _reset_swipes_if_needed(db, user):
 
 def _get_feed(db, user, limit=10):
     try:
+        db.execute(
+            """UPDATE users SET last_active=datetime('now')
+               WHERE id=? AND COALESCE(last_active,'') < datetime('now','-5 minutes')""",
+            (user.id,),
+        )
+        db.commit()
         liked = [r[0] for r in db.execute("SELECT to_user FROM likes WHERE from_user=?", (user.id,)).fetchall()]
         skipped = [r[0] for r in db.execute("SELECT skipped_id FROM skips WHERE user_id=?", (user.id,)).fetchall()]
         blocked = [r[0] for r in db.execute("SELECT blocked_id FROM user_blocks WHERE blocker_id=?", (user.id,)).fetchall()]
@@ -115,23 +128,30 @@ def _get_feed(db, user, limit=10):
             age_params = (max_age,)
 
         rows = db.execute(
-            f"""SELECT {_COLS} FROM users
+            f"""SELECT {_COLS},
+                       CASE
+                           WHEN boosted_until > datetime('now')
+                             OR id IN (
+                                 SELECT user_id FROM boost_grants
+                                 WHERE expires_at > datetime('now')
+                             )
+                           THEN 0
+                           WHEN id IN (SELECT from_user FROM likes WHERE to_user=?) THEN 1
+                           ELSE 2
+                       END AS discovery_priority,
+                       CASE WHEN last_active >= datetime('now','-72 hours')
+                            THEN 0 ELSE 1 END AS activity_bucket
+                FROM users
                 WHERE id NOT IN ({placeholders})
                 {age_sql}
                 AND is_blocked=0 AND is_rejected=0 AND is_approved=1
-                ORDER BY CASE
-                    WHEN boosted_until > datetime('now')
-                      OR id IN (
-                          SELECT user_id FROM boost_grants
-                          WHERE expires_at > datetime('now')
-                      )
-                    THEN 0 ELSE 1 END, RANDOM()
+                ORDER BY discovery_priority, activity_bucket, RANDOM()
                 """,
-            (*excluded, *age_params),
+            (user.id, *excluded, *age_params),
         ).fetchall()
-        result = []
+        ranked_profiles = []
         for r in rows:
-            u = row_to_user(r)
+            u = row_to_user(r[:len(USER_COLS)])
             if not is_compatible(
                 user.gender,
                 getattr(user, "interested_in", ""),
@@ -139,14 +159,28 @@ def _get_feed(db, user, limit=10):
                 getattr(u, "interested_in", ""),
             ):
                 continue
+            if not candidate_accepts_age(
+                user.age,
+                getattr(u, "min_age", 0),
+                getattr(u, "max_age", 0),
+            ):
+                continue
             if max_distance and getattr(user, "lat", 0) and getattr(u, "lat", 0):
                 d = _haversine(user.lat, user.lng, u.lat, u.lng)
                 if d > max_distance:
                     continue
-            result.append(u)
-            if len(result) >= limit:
-                break
-        return result
+            rank = discovery_rank(
+                r[-2],
+                r[-1],
+                getattr(u, "last_active", ""),
+                interest_overlap_count(
+                    getattr(user, "interests", "[]"),
+                    getattr(u, "interests", "[]"),
+                ),
+            )
+            ranked_profiles.append((rank, u))
+        ranked_profiles.sort(key=lambda item: item[0])
+        return [profile for _, profile in ranked_profiles[:limit]]
     except Exception as e:
         print(f"[FEED] error: {e}")
         return []
