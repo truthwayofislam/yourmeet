@@ -341,6 +341,44 @@ def init_db():
             skipped_id INTEGER NOT NULL,
             PRIMARY KEY (user_id, skipped_id)
         )""",
+        """CREATE TABLE IF NOT EXISTS star_purchases (
+            purchase_id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            telegram_user_id TEXT NOT NULL,
+            product TEXT NOT NULL,
+            target_id INTEGER,
+            amount_stars INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            note TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now')),
+            paid_at TEXT DEFAULT ''
+        )""",
+        """CREATE TABLE IF NOT EXISTS telegram_star_payments (
+            charge_id TEXT PRIMARY KEY,
+            purchase_id TEXT NOT NULL UNIQUE,
+            user_id INTEGER NOT NULL,
+            telegram_user_id TEXT NOT NULL,
+            amount_stars INTEGER NOT NULL,
+            currency TEXT NOT NULL,
+            created_at TEXT DEFAULT (datetime('now'))
+        )""",
+        """CREATE TABLE IF NOT EXISTS premium_grants (
+            purchase_id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            premium_until TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS boost_grants (
+            purchase_id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            expires_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS unlocked_likes (
+            user_id INTEGER NOT NULL,
+            liker_id INTEGER NOT NULL,
+            purchase_id TEXT NOT NULL UNIQUE,
+            created_at TEXT DEFAULT (datetime('now')),
+            PRIMARY KEY (user_id, liker_id)
+        )""",
         """CREATE TABLE IF NOT EXISTS referrals (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             referrer_id INTEGER NOT NULL,
@@ -445,6 +483,9 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_likes_from ON likes(from_user)",
         "CREATE INDEX IF NOT EXISTS idx_likes_to ON likes(to_user)",
         "CREATE INDEX IF NOT EXISTS idx_chat_active ON chat_sessions(is_active)",
+        "CREATE INDEX IF NOT EXISTS idx_star_purchases_user_status ON star_purchases(user_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_boost_grants_active ON boost_grants(user_id, expires_at)",
+        "CREATE INDEX IF NOT EXISTS idx_unlocked_likes_user ON unlocked_likes(user_id)",
         # Enforce uniqueness on existing tables. These use IF NOT EXISTS so they
         # are idempotent on every startup, and they actually create the constraint
         # even when the table already exists (inline UNIQUE in the DDL above is

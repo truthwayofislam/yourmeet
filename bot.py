@@ -108,6 +108,13 @@ def build_bot() -> Application:
     app.add_handler(PrivateCallbackQueryHandler(cb_like, pattern=r"^like:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_skip, pattern=r"^skip:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_superlike, pattern=r"^superlike:"))
+    app.add_handler(PrivateCallbackQueryHandler(cb_boost_purchase, pattern=r"^purchase:boost$"))
+    app.add_handler(PrivateCallbackQueryHandler(cb_reveal_like, pattern=r"^reveal:\d+$"))
+    app.add_handler(PrivateCallbackQueryHandler(cb_rewind, pattern=r"^rewind$"))
+    app.add_handler(PrivateCallbackQueryHandler(cb_icebreaker, pattern=r"^icebreaker:\d+$"))
+    app.add_handler(PrivateCallbackQueryHandler(
+        cb_icebreaker_cancel, pattern=r"^icebreaker_cancel:[0-9a-f]{32}$"
+    ))
     app.add_handler(PrivateCallbackQueryHandler(cb_next, pattern=r"^next$"))
     app.add_handler(PrivateCallbackQueryHandler(cb_unmatch, pattern=r"^unmatch:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_block_user, pattern=r"^blockuser:"))
@@ -215,20 +222,32 @@ def _main_keyboard():
     )
 
 
-def _browse_keyboard(target_id: int, super_left: int, profile_url: str = None):
+def _browse_keyboard(
+    target_id: int,
+    super_left: int,
+    profile_url: str = None,
+    can_rewind: bool = False,
+):
     if super_left >= 999999:
         sl_text = "⭐ Super Like (∞)"
     elif super_left > 0:
         sl_text = f"⭐ Super Like ({super_left})"
     else:
-        sl_text = "⭐ Super Like (0)"
+        sl_text = "💌 Super Like + Note — 20 Stars"
     rows = [
         [
             InlineKeyboardButton("❤️ Like", callback_data=f"like:{target_id}"),
             InlineKeyboardButton("👎 Skip", callback_data=f"skip:{target_id}"),
         ],
-        [InlineKeyboardButton(sl_text, callback_data=f"superlike:{target_id}")],
     ]
+    if super_left > 0:
+        rows.append([InlineKeyboardButton(sl_text, callback_data=f"superlike:{target_id}")])
+    else:
+        rows.append([InlineKeyboardButton(sl_text, callback_data=f"icebreaker:{target_id}")])
+    if can_rewind:
+        rows.append([InlineKeyboardButton(
+            "↩️ Undo Last Skip — 10 Stars", callback_data="rewind"
+        )])
     if profile_url:
         rows.append([InlineKeyboardButton("👤 Full Profile", url=profile_url)])
     rows.append([InlineKeyboardButton("⚠️ Report", callback_data=f"report:{target_id}")])
@@ -895,7 +914,7 @@ async def cmd_browse(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _send_next_profile(update.message, user, ctx)
 
 
-async def _send_next_profile(message, user, ctx=None):
+async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
     from database import get_conn, row_to_user, USER_COLS
     db = get_conn()
     lang = getattr(user, "language", "en") or "en"
@@ -916,7 +935,7 @@ async def _send_next_profile(message, user, ctx=None):
         user.__dict__["daily_swipes"] = limit
         user.__dict__["super_likes_left"] = 1
 
-    if not user.is_premium and user.daily_swipes <= 0:
+    if not force_profile_id and not user.is_premium and user.daily_swipes <= 0:
         db.close()
         sent = await message.reply_text(s(lang, "swipes_over"))
         if ctx:
@@ -928,6 +947,11 @@ async def _send_next_profile(message, user, ctx=None):
     cols = ", ".join(USER_COLS)
     liked = [r[0] for r in db.execute("SELECT to_user FROM likes WHERE from_user=?", (user.id,)).fetchall()]
     skipped = [r[0] for r in db.execute("SELECT skipped_id FROM skips WHERE user_id=?", (user.id,)).fetchall()]
+    last_skip = db.execute(
+        "SELECT skipped_id FROM skips WHERE user_id=? ORDER BY rowid DESC LIMIT 1",
+        (user.id,),
+    ).fetchone()
+    can_rewind = bool(last_skip)
     blocked = [r[0] for r in db.execute("SELECT blocked_id FROM user_blocks WHERE blocker_id=?", (user.id,)).fetchall()]
     # Also hide profiles of users who blocked ME — they must not be swipable.
     blocked_me = [r[0] for r in db.execute("SELECT blocker_id FROM user_blocks WHERE blocked_id=?", (user.id,)).fetchall()]
@@ -951,16 +975,20 @@ async def _send_next_profile(message, user, ctx=None):
 
     # Reciprocity tiering: boosted > already-likes-you > everyone else.
     # People who liked you surfacing first directly raises match rate.
+    force_sql = "AND id=?" if force_profile_id else ""
     rows = db.execute(
         f"""SELECT {cols} FROM users
             WHERE id NOT IN ({placeholders})
             {age_sql}
+            {force_sql}
             AND is_blocked=0 AND is_rejected=0 AND is_approved=1
             ORDER BY CASE
-                WHEN boosted_until > datetime('now') THEN 0
+                WHEN boosted_until > datetime('now')
+                  OR id IN (SELECT user_id FROM boost_grants WHERE expires_at > datetime('now'))
+                THEN 0
                 WHEN id IN (SELECT from_user FROM likes WHERE to_user=?) THEN 1
                 ELSE 2 END, RANDOM()""",
-        (*excluded, *age_params, user.id),
+        (*excluded, *age_params, *((force_profile_id,) if force_profile_id else ()), user.id),
     ).fetchall()
     liked_me = {r[0] for r in db.execute(
         "SELECT from_user FROM likes WHERE to_user=?", (user.id,)
@@ -1046,7 +1074,7 @@ async def _send_next_profile(message, user, ctx=None):
             profile_url = make_profile_link(user.id, profile.id)
         except Exception as e:
             print(f"[BROWSE] profile link failed: {e}")
-    keyboard = _browse_keyboard(profile.id, super_left, profile_url)
+    keyboard = _browse_keyboard(profile.id, super_left, profile_url, can_rewind)
 
     # Mystery Mode (Premium): hide the photo while active.
     from datetime import datetime as _dt
@@ -1305,7 +1333,13 @@ async def cb_next(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _send_next_profile(query.message, user, ctx)
 
 
-async def _do_like(user, target_id: int, is_super: bool) -> bool:
+async def _do_like(
+    user,
+    target_id: int,
+    is_super: bool,
+    paid: bool = False,
+    notify: bool = True,
+) -> bool:
     from database import get_conn, row_to_user, USER_COLS, DuplicateError
     db = get_conn()
 
@@ -1317,7 +1351,7 @@ async def _do_like(user, target_id: int, is_super: bool) -> bool:
         pass
 
     try:
-        if not user.is_premium:
+        if not user.is_premium and not paid:
             row = db.execute("SELECT daily_swipes, super_likes_left FROM users WHERE id=?", (user.id,)).fetchone()
             swipes = row[0] if row else 0
             super_left = row[1] if row else 0
@@ -1340,7 +1374,7 @@ async def _do_like(user, target_id: int, is_super: bool) -> bool:
                     "INSERT INTO likes (from_user, to_user, is_super) VALUES (?,?,?)",
                     (user.id, target_id, int(is_super)),
                 )
-                if not user.is_premium:
+                if not user.is_premium and not paid:
                     # Guards prevent the counter going negative on rapid
                     # double-taps (Turso has no real transactions).
                     db.execute(
@@ -1354,6 +1388,11 @@ async def _do_like(user, target_id: int, is_super: bool) -> bool:
                         )
             except DuplicateError:
                 pass  # concurrent duplicate — benign, continue
+        elif paid and is_super:
+            db.execute(
+                "UPDATE likes SET is_super=1 WHERE from_user=? AND to_user=?",
+                (user.id, target_id),
+            )
 
         # Don't notify the target if they blocked the liker.
         target_blocked_liker = db.execute(
@@ -1438,7 +1477,7 @@ async def _do_like(user, target_id: int, is_super: bool) -> bool:
         return True
 
     # One-sided like — the notification reveals more profile details to Premium users.
-    if liked_new and target and target.telegram_id and not target_blocked_liker:
+    if notify and liked_new and target and target.telegram_id and not target_blocked_liker:
         try:
             from main import bot_app
             if bot_app and target.is_premium:
@@ -1721,21 +1760,215 @@ async def cmd_boost(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     lang = (user.language if user else _lang(update)) or "en"
     if not user or not user.is_premium:
         await _cleanup_chat(ctx, update.effective_chat.id)
-        sent = await update.message.reply_text("👑 Boost is a Premium feature. Use /premium to upgrade!")
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                "⚡ 30-Min Boost — 35 Stars",
+                callback_data="purchase:boost",
+            )
+        ]])
+        sent = await update.message.reply_text(
+            "Give your profile a 30-minute visibility boost.",
+            reply_markup=keyboard,
+        )
         await _track_bot_message(ctx, sent.message_id)
         return
-    from datetime import datetime, timedelta
     from database import get_conn
+    from routers.payment import activate_boost
     db = get_conn()
-    until = (datetime.utcnow() + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
-    db.execute("UPDATE users SET boosted_until=? WHERE id=?", (until, user.id))
-    db.commit()
+    activate_boost(user.id, db)
     db.close()
     await _cleanup_chat(ctx, update.effective_chat.id)
     keyboard = _main_keyboard()
     sent = await update.message.reply_text(s(lang, "boost_active"), parse_mode="HTML", reply_markup=keyboard)
     ctx.user_data["last_keyboard_msg_id"] = sent.message_id
     await _track_bot_message(ctx, sent.message_id)
+
+
+async def _start_star_purchase(query, ctx, product, target_id=None):
+    from routers.payment import STAR_PRODUCTS, send_star_invoice
+    details = STAR_PRODUCTS[product]
+    try:
+        await send_star_invoice(
+            str(query.from_user.id),
+            details["title"],
+            product,
+            details["stars"],
+            target_id=target_id,
+            bot=ctx.bot,
+        )
+        await query.answer()
+    except ValueError as e:
+        await query.answer(str(e), show_alert=True)
+    except Exception as e:
+        print(f"[PAYMENT] could not send {product} invoice: {e}")
+        await query.answer("Payment is temporarily unavailable. Please try again.", show_alert=True)
+
+
+async def cb_boost_purchase(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await _start_star_purchase(update.callback_query, ctx, "boost_30m")
+
+
+async def cb_reveal_like(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    target_id = int(query.data.split(":")[1])
+    await _start_star_purchase(query, ctx, "reveal_like", target_id)
+
+
+async def cb_rewind(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await _start_star_purchase(update.callback_query, ctx, "rewind_last")
+
+
+async def cb_icebreaker(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    target_id = int(query.data.split(":")[1])
+    await _start_star_purchase(query, ctx, "icebreaker", target_id)
+
+
+async def cb_icebreaker_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    purchase_id = query.data.split(":", 1)[1]
+    telegram_user_id = str(update.effective_user.id)
+    from database import get_conn
+    db = get_conn()
+    purchase = db.execute(
+        """SELECT p.status, pay.charge_id FROM star_purchases p
+           JOIN telegram_star_payments pay ON pay.purchase_id=p.purchase_id
+           WHERE p.purchase_id=? AND p.telegram_user_id=? AND p.product='icebreaker'""",
+        (purchase_id, telegram_user_id),
+    ).fetchone()
+    if not purchase or purchase[0] != "awaiting_note":
+        db.close()
+        await query.answer("This purchase can no longer be cancelled.", show_alert=True)
+        return
+    try:
+        await ctx.bot.refund_star_payment(
+            user_id=int(telegram_user_id),
+            telegram_payment_charge_id=purchase[1],
+        )
+        db.execute(
+            "UPDATE star_purchases SET status='refunded' "
+            "WHERE purchase_id=? AND status='awaiting_note'",
+            (purchase_id,),
+        )
+        db.commit()
+    except Exception as e:
+        print(f"[PAYMENT] icebreaker refund failed for {purchase_id}: {e}")
+        await query.answer(
+            "Refund could not be completed. Please contact Vibely support.",
+            show_alert=True,
+        )
+        return
+    finally:
+        db.close()
+    await query.answer("Payment refunded.")
+    sent = await query.message.reply_text("✅ Your 20 Stars have been refunded.")
+    await _track_bot_message(ctx, sent.message_id)
+
+
+async def _process_icebreaker_note(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    telegram_user_id = str(update.effective_user.id)
+    from database import get_conn, row_to_user, USER_COLS
+    db = get_conn()
+    row = db.execute(
+        """SELECT purchase_id, target_id, status, note FROM star_purchases
+           WHERE telegram_user_id=? AND product='icebreaker'
+             AND status IN ('awaiting_note','note_ready')
+           ORDER BY rowid DESC LIMIT 1""",
+        (telegram_user_id,),
+    ).fetchone()
+    if not row:
+        db.close()
+        return False
+    purchase_id, target_id, status, note = row
+    if status == "awaiting_note":
+        if not text or len(text) > 100:
+            sent = await update.message.reply_text(
+                "Please send a note from 1 to 100 characters."
+            )
+            await _track_bot_message(ctx, sent.message_id)
+            db.close()
+            return True
+        db.execute(
+            "UPDATE star_purchases SET note=?, status='note_ready' "
+            "WHERE purchase_id=? AND status='awaiting_note'",
+            (text, purchase_id),
+        )
+        db.commit()
+        note = text
+    db.close()
+
+    user = _get_user(telegram_user_id)
+    if not user:
+        return True
+    db = get_conn()
+    target_row = db.execute(
+        f"SELECT {', '.join(USER_COLS)} FROM users WHERE id=?",
+        (target_id,),
+    ).fetchone()
+    target = row_to_user(target_row)
+    from routers.payment import _target_is_available
+    valid_target = bool(target and _target_is_available(db, user.id, "icebreaker", target_id))
+    if not valid_target:
+        refund = db.execute(
+            "SELECT charge_id FROM telegram_star_payments WHERE purchase_id=?",
+            (purchase_id,),
+        ).fetchone()
+        db.close()
+        try:
+            if refund:
+                await ctx.bot.refund_star_payment(
+                    user_id=int(telegram_user_id),
+                    telegram_payment_charge_id=refund[0],
+                )
+                db = get_conn()
+                db.execute(
+                    "UPDATE star_purchases SET status='refunded' WHERE purchase_id=?",
+                    (purchase_id,),
+                )
+                db.commit()
+                db.close()
+                await update.message.reply_text(
+                    "That profile is no longer available. Your 20 Stars have been refunded."
+                )
+            else:
+                await update.message.reply_text(
+                    "That profile is no longer available. Please contact Vibely support for your refund."
+                )
+        except Exception as e:
+            print(f"[PAYMENT] invalid icebreaker refund failed for {purchase_id}: {e}")
+            await update.message.reply_text(
+                "That profile is no longer available. Please contact Vibely support for your refund."
+            )
+        return True
+    db.close()
+
+    matched = await _do_like(user, target_id, is_super=True, paid=True, notify=False)
+    try:
+        await _send_liker_profile(
+            ctx.bot, target.telegram_id, user, ctx=ctx, note=note
+        )
+    except Exception as e:
+        print(f"[ICEBREAKER] delivery failed for purchase {purchase_id}: {e}")
+        sent = await update.message.reply_text(
+            "Your note is saved and we couldn't deliver it yet. Please send any message here to retry."
+        )
+        await _track_bot_message(ctx, sent.message_id)
+        return True
+
+    db = get_conn()
+    db.execute(
+        "UPDATE star_purchases SET status='completed' "
+        "WHERE purchase_id=? AND status='note_ready'",
+        (purchase_id,),
+    )
+    db.commit()
+    db.close()
+    sent = await update.message.reply_text(
+        "💌 Your Super Like and note have been sent."
+        if not matched else "💌 Your note was sent and you have a new match!"
+    )
+    await _track_bot_message(ctx, sent.message_id)
+    return True
 
 
 async def cmd_mystery(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1783,11 +2016,7 @@ async def cmd_mystery(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_likes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Premium only — see who liked you, with a Like-back button per user.
-
-    The old endpoint was HTTP-only and died with the mini app; this restores
-    the advertised 'See who liked you' premium benefit in bot-only mode.
-    """
+    """Show Premium users all likes and sell single-profile reveals to others."""
     tg_id = str(update.effective_user.id)
     chat_id = update.effective_chat.id
     try:
@@ -1795,22 +2024,26 @@ async def cmd_likes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
     user = _get_user(tg_id)
-    if not user or not user.is_premium:
-        sent = await update.message.reply_text("⭐ Who liked you is a Premium feature. Use /premium to upgrade!")
+    if not user:
         return
     from database import get_conn, row_to_user, USER_COLS
     cols = ", ".join(USER_COLS)
     db = get_conn()
     rows = db.execute(
         """SELECT l.from_user, l.is_super FROM likes l
-           WHERE l.to_user=?
-           AND l.from_user NOT IN (SELECT blocked_id FROM user_blocks WHERE blocker_id=?)
-           AND l.from_user NOT IN (SELECT blocker_id FROM user_blocks WHERE blocked_id=?)
-           ORDER BY l.is_super DESC, l.id DESC LIMIT 10""",
+           JOIN users u ON u.id=l.from_user
+           WHERE l.to_user=? AND u.is_approved=1 AND u.is_blocked=0
+             AND u.is_rejected=0 AND u.age>=18
+             AND NOT EXISTS (
+                 SELECT 1 FROM user_blocks b
+                 WHERE (b.blocker_id=? AND b.blocked_id=l.from_user)
+                    OR (b.blocker_id=l.from_user AND b.blocked_id=?)
+             )
+           ORDER BY l.is_super DESC, l.id DESC""",
         (user.id, user.id, user.id),
     ).fetchall()
-    db.close()
     if not rows:
+        db.close()
         await _cleanup_chat(ctx, chat_id)
         sent = await update.message.reply_text(
             "💔 No likes yet — keep browsing with /browse!",
@@ -1819,23 +2052,109 @@ async def cmd_likes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["last_keyboard_msg_id"] = sent.message_id
         await _track_bot_message(ctx, sent.message_id)
         return
-    text = "⭐ <b>Who Liked You</b>\n\n"
-    buttons = []
-    db2 = get_conn()
+
+    profile_rows = []
     for from_id, is_super in rows:
-        r = db2.execute(f"SELECT {cols} FROM users WHERE id=?", (from_id,)).fetchone()
-        u = row_to_user(r)
-        if not u:
-            continue
-        star = " ⭐ SUPER" if is_super else ""
-        text += f"• <b>{esc(u.name)}</b>, {u.age} — {esc(u.city) or '-'}{star}\n"
-        buttons.append([InlineKeyboardButton(f"❤️ Like back — {u.name}", callback_data=f"like:{u.id}")])
-    db2.close()
+        profile_row = db.execute(f"SELECT {cols} FROM users WHERE id=?", (from_id,)).fetchone()
+        liker = row_to_user(profile_row)
+        if liker:
+            profile_rows.append((liker, bool(is_super)))
+    unlocked = {
+        row[0] for row in db.execute(
+            "SELECT liker_id FROM unlocked_likes WHERE user_id=?",
+            (user.id,),
+        ).fetchall()
+    }
+    db.close()
+
     await _cleanup_chat(ctx, chat_id)
-    markup = InlineKeyboardMarkup(buttons) if buttons else _main_keyboard()
-    sent = await ctx.bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+    if user.is_premium:
+        text = "⭐ <b>Who Liked You</b>\n\n"
+        buttons = []
+        for liker, is_super in profile_rows[:10]:
+            star = " ⭐ SUPER" if is_super else ""
+            text += f"• <b>{esc(liker.name)}</b>, {liker.age} — {esc(liker.city) or '-'}{star}\n"
+            buttons.append([
+                InlineKeyboardButton(
+                    f"❤️ Like back — {liker.name}",
+                    callback_data=f"like:{liker.id}",
+                )
+            ])
+        markup = InlineKeyboardMarkup(buttons) if buttons else _main_keyboard()
+        sent = await ctx.bot.send_message(
+            chat_id, text, parse_mode="HTML", reply_markup=markup
+        )
+        ctx.user_data["last_keyboard_msg_id"] = sent.message_id
+        await _track_bot_message(ctx, sent.message_id)
+        return
+
+    revealed = [(liker, is_super) for liker, is_super in profile_rows if liker.id in unlocked]
+    locked = [(liker, is_super) for liker, is_super in profile_rows if liker.id not in unlocked]
+    for liker, _is_super in revealed:
+        await _send_liker_profile(ctx.bot, chat_id, liker, ctx)
+
+    if not locked:
+        return
+    liker, _is_super = locked[0]
+    masked_name = f"{liker.name[:1]}•••" if liker.name else "Someone"
+    preview = (
+        f"💖 <b>{len(profile_rows)} people liked you!</b>\n\n"
+        f"👤 <b>{esc(masked_name)}</b>, {liker.age} — {esc(liker.city) or '-'}\n"
+        "🔒 Photo and full profile are hidden."
+    )
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "🔓 Reveal This Profile — 15 Stars",
+            callback_data=f"reveal:{liker.id}",
+        )],
+        [InlineKeyboardButton("👑 Unlock All with Premium", callback_data="cmd:premium")],
+    ])
+    sent = await ctx.bot.send_message(
+        chat_id, preview, parse_mode="HTML", reply_markup=markup
+    )
     ctx.user_data["last_keyboard_msg_id"] = sent.message_id
     await _track_bot_message(ctx, sent.message_id)
+
+
+async def _send_liker_profile(bot, chat_id, liker, ctx=None, note=None):
+    intent = {
+        "long_term": "Long-term",
+        "short_term": "Something casual",
+        "new_friends": "New friends",
+        "figuring_it_out": "Still figuring it out",
+    }.get(getattr(liker, "dating_intent", "long_term"), "Long-term")
+    text = (
+        f"💖 <b>{esc(liker.name)}, {liker.age}</b> — {esc(liker.city) or '-'}\n\n"
+        f"{esc((liker.bio or '')[:350])}\n\n"
+        f"✨ Looking for: {intent}"
+    )
+    if note:
+        text = f"💌 <b>Super Like + note</b>\n\n{esc(note)}\n\n{text}"
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("❤️ Like back", callback_data=f"like:{liker.id}")],
+        [InlineKeyboardButton("⚠️ Report", callback_data=f"report:{liker.id}")],
+    ])
+    try:
+        if liker.photo:
+            sent = await bot.send_photo(
+                chat_id=chat_id,
+                photo=liker.photo,
+                caption=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        else:
+            sent = await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        if ctx:
+            await _track_bot_message(ctx, sent.message_id)
+    except Exception as e:
+        print(f"[BOT] liker profile delivery failed: {e}")
+        raise
 
 
 async def cmd_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2104,29 +2423,28 @@ async def cb_block_user(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cb_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     plan = query.data.split(":")[1]
-    tg_id = str(update.effective_user.id)
-    user = _get_user(tg_id)
-    if not user:
-        return
     from routers.payment import PLANS
     if plan not in PLANS:
+        await query.answer("Invalid Premium plan.", show_alert=True)
         return
     p = PLANS[plan]
     await _cleanup_chat(ctx, update.effective_chat.id)
     try:
-        await ctx.bot.send_invoice(
-            chat_id=tg_id,
-            title=p["title"],
-            description=p["desc"],
-            payload=f"premium:{plan}:{user.id}",
-            currency="XTR",
-            prices=[{"label": p["title"], "amount": p["stars"]}],
-            provider_token="",
+        from routers.payment import send_star_invoice
+        await send_star_invoice(
+            str(update.effective_user.id),
+            p["title"],
+            f"premium_{plan}",
+            p["stars"],
+            bot=ctx.bot,
         )
+        await query.answer()
+    except ValueError as e:
+        await query.answer(str(e), show_alert=True)
     except Exception as e:
         print(f"[BOT] send_invoice failed: {e}")
+        await query.answer("Payment is temporarily unavailable. Please try again.", show_alert=True)
 
 
 async def cb_filter(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2237,11 +2555,27 @@ async def cb_language(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def pre_checkout(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.pre_checkout_query
-    payload = query.invoice_payload or ""
-    parts = payload.split(":")
-    from routers.payment import PLANS
-    if len(parts) != 3 or parts[0] != "premium" or parts[1] not in PLANS:
-        await query.answer(ok=False, error_message="Invalid purchase. Please try again with /premium.")
+    from database import get_conn
+    from routers.payment import validate_star_checkout
+    db = get_conn()
+    try:
+        purchase = validate_star_checkout(
+            query.invoice_payload,
+            query.from_user.id,
+            query.currency,
+            query.total_amount,
+            db,
+        )
+    except Exception as e:
+        print(f"[PAYMENT] pre-checkout validation failed: {e}")
+        purchase = None
+    finally:
+        db.close()
+    if not purchase:
+        await query.answer(
+            ok=False,
+            error_message="This purchase is no longer available. Please start again.",
+        )
         return
     await query.answer(ok=True)
 
@@ -2249,31 +2583,147 @@ async def pre_checkout(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     tg_id = str(update.effective_user.id)
     payment = update.message.successful_payment
-    payload = payment.invoice_payload
-    plan = payload.split(":")[1] if payload.count(":") >= 2 else ""
-    from routers.payment import PLANS
-    # Defense in depth: Telegram echoes the invoice's own payload and amount,
-    # but never activate premium unless the paid amount matches the plan price.
-    if plan not in PLANS or payment.currency != "XTR" or payment.total_amount != PLANS[plan]["stars"]:
-        print(
-            f"[PAYMENT] rejected: plan={plan} currency={payment.currency} "
-            f"amount={payment.total_amount} expected={PLANS.get(plan, {}).get('stars')}"
-        )
-        return
     from database import get_conn
-    db = get_conn()
-    from routers.payment import handle_successful_payment
-    await handle_successful_payment(tg_id, payload, db)
-    db.close()
-    user = _get_user(tg_id)
-    lang = (user.language if user else "en") or "en"
-    premium_until = user.premium_until[:10] if user and user.premium_until else "-"
-    await _cleanup_chat(ctx, update.effective_chat.id)
-    sent = await update.message.reply_text(
-        s(lang, "premium_activated", date=premium_until),
-        parse_mode="HTML"
+    from routers.payment import (
+        handle_successful_payment,
+        normalize_legacy_premium_payment,
     )
-    await _track_bot_message(ctx, sent.message_id)
+    db = get_conn()
+    try:
+        payload = payment.invoice_payload or ""
+        if payload.startswith("premium:"):
+            payload = normalize_legacy_premium_payment(
+                payload,
+                tg_id,
+                payment.telegram_payment_charge_id,
+                payment.currency,
+                payment.total_amount,
+                db,
+            )
+        purchase = handle_successful_payment(
+            tg_id,
+            payload,
+            payment.telegram_payment_charge_id,
+            payment.currency,
+            payment.total_amount,
+            db,
+        )
+    finally:
+        db.close()
+    if not purchase:
+        print(f"[PAYMENT] ignored invalid, duplicate, or untracked payment from {tg_id}")
+        return
+
+    await _cleanup_chat(ctx, update.effective_chat.id)
+    product = purchase["product"]
+    if product.startswith("premium_"):
+        user = _get_user(tg_id)
+        lang = (user.language if user else "en") or "en"
+        premium_until = user.premium_until[:10] if user and user.premium_until else "-"
+        sent = await update.message.reply_text(
+            s(lang, "premium_activated", date=premium_until),
+            parse_mode="HTML",
+        )
+        await _track_bot_message(ctx, sent.message_id)
+    elif product == "boost_30m":
+        sent = await update.message.reply_text(
+            f"⚡ Your 30-minute Boost is active until {purchase['boost_expires_at']}."
+        )
+        await _track_bot_message(ctx, sent.message_id)
+    elif product == "reveal_like":
+        from database import USER_COLS, row_to_user
+        db = get_conn()
+        try:
+            target_row = db.execute(
+                f"SELECT {', '.join(USER_COLS)} FROM users WHERE id=?",
+                (purchase["target_id"],),
+            ).fetchone()
+            target = row_to_user(target_row)
+            blocked = db.execute(
+                "SELECT 1 FROM user_blocks WHERE (blocker_id=? AND blocked_id=?) "
+                "OR (blocker_id=? AND blocked_id=?)",
+                (purchase["user_id"], purchase["target_id"], purchase["target_id"], purchase["user_id"]),
+            ).fetchone()
+            still_likes = db.execute(
+                "SELECT 1 FROM likes WHERE from_user=? AND to_user=?",
+                (purchase["target_id"], purchase["user_id"]),
+            ).fetchone()
+        finally:
+            db.close()
+        if (
+            target
+            and target.is_approved
+            and not target.is_blocked
+            and not target.is_rejected
+            and target.age >= 18
+            and not blocked
+            and still_likes
+        ):
+            await _send_liker_profile(ctx.bot, update.effective_chat.id, target, ctx)
+        else:
+            db = get_conn()
+            charge = db.execute(
+                "SELECT charge_id FROM telegram_star_payments WHERE purchase_id=?",
+                (purchase["purchase_id"],),
+            ).fetchone()
+            db.close()
+            try:
+                if charge:
+                    await ctx.bot.refund_star_payment(
+                        user_id=update.effective_user.id,
+                        telegram_payment_charge_id=charge[0],
+                    )
+                    db = get_conn()
+                    db.execute(
+                        "DELETE FROM unlocked_likes WHERE purchase_id=?",
+                        (purchase["purchase_id"],),
+                    )
+                    db.execute(
+                        "UPDATE star_purchases SET status='refunded' WHERE purchase_id=?",
+                        (purchase["purchase_id"],),
+                    )
+                    db.commit()
+                    db.close()
+                    sent = await update.message.reply_text(
+                        "That profile is no longer available. Your 15 Stars have been refunded."
+                    )
+                else:
+                    sent = await update.message.reply_text(
+                        "That profile is no longer available. Please contact Vibely support."
+                    )
+            except Exception as e:
+                print(f"[PAYMENT] reveal refund failed for {purchase['purchase_id']}: {e}")
+                sent = await update.message.reply_text(
+                    "That profile is no longer available. Please contact Vibely support for help."
+                )
+            await _track_bot_message(ctx, sent.message_id)
+    elif product == "rewind_last":
+        user = _get_user(tg_id)
+        if user:
+            await _send_next_profile(
+                update.message,
+                user,
+                ctx,
+                force_profile_id=purchase["target_id"],
+            )
+        else:
+            sent = await update.message.reply_text("Your profile could not be loaded. Please try /browse.")
+            await _track_bot_message(ctx, sent.message_id)
+    elif product == "icebreaker":
+        purchase_id = purchase["purchase_id"]
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                "Cancel and refund 20 Stars",
+                callback_data=f"icebreaker_cancel:{purchase_id}",
+            )
+        ]])
+        sent = await update.message.reply_text(
+            "💌 Send your Super Like note (1–100 characters).",
+            reply_markup=keyboard,
+        )
+        await _track_bot_message(ctx, sent.message_id)
+    else:
+        print(f"[PAYMENT] unhandled product {product!r} for {purchase['purchase_id']}")
 
 
 # ── Message forwarding ────────────────────────────────────────────────────────
@@ -2281,6 +2731,8 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     tg_id = str(update.effective_user.id)
     text = (update.message.text or "").strip()
+    if await _process_icebreaker_note(update, ctx, text):
+        return
 
     # ── Persistent reply keyboard taps ──
     # Telegram sends the button text as a normal message — route it to the

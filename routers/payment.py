@@ -1,17 +1,451 @@
-import os
-from datetime import datetime, timedelta
+import hashlib
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from database import get_db
+
+from database import get_conn
 from routers.auth import get_current_user
-from textsafe import esc
 
 router = APIRouter()
 
 PLANS = {
-    "monthly":   {"stars": 150, "days": 30,  "title": "YourMeet Premium — 1 Month",  "desc": "Unlimited likes, super likes, chat & more for 30 days"},
-    "quarterly": {"stars": 350, "days": 90,  "title": "YourMeet Premium — 3 Months", "desc": "Unlimited likes, super likes, chat & more for 90 days"},
+    "monthly": {
+        "stars": 150,
+        "days": 30,
+        "title": "Vibely Premium — 1 Month",
+        "desc": "Unlimited likes, super likes, chat & more for 30 days",
+    },
+    "quarterly": {
+        "stars": 350,
+        "days": 90,
+        "title": "Vibely Premium — 3 Months",
+        "desc": "Unlimited likes, super likes, chat & more for 90 days",
+    },
 }
+
+STAR_PRODUCTS = {
+    "boost_30m": {
+        "stars": 35,
+        "title": "Vibely 30-Minute Boost",
+        "desc": "Prioritized profile visibility for 30 minutes",
+    },
+    "reveal_like": {
+        "stars": 15,
+        "title": "Reveal One Like",
+        "desc": "Reveal one profile that liked you",
+    },
+    "rewind_last": {
+        "stars": 10,
+        "title": "Undo Last Skip",
+        "desc": "Bring back the profile you skipped most recently",
+    },
+    "icebreaker": {
+        "stars": 20,
+        "title": "Super Like + Note",
+        "desc": "Send a Super Like with a note of up to 100 characters",
+    },
+}
+
+for _plan, _details in PLANS.items():
+    STAR_PRODUCTS[f"premium_{_plan}"] = {
+        "stars": _details["stars"],
+        "title": _details["title"],
+        "desc": _details["desc"],
+    }
+
+
+def _parts(payload):
+    if not isinstance(payload, str) or ":" not in payload:
+        return None, None
+    product, purchase_id = payload.split(":", 1)
+    if product not in STAR_PRODUCTS or not purchase_id:
+        return None, None
+    return product, purchase_id
+
+
+def normalize_legacy_premium_payment(
+    payload, telegram_user_id, charge_id, currency, total_amount, db
+):
+    """Track a Premium invoice created before server-side purchase records existed."""
+    parts = payload.split(":") if isinstance(payload, str) else []
+    if (
+        len(parts) != 3
+        or parts[0] != "premium"
+        or parts[1] not in PLANS
+        or not charge_id
+        or currency != "XTR"
+        or total_amount != PLANS[parts[1]]["stars"]
+    ):
+        return None
+    try:
+        user_id = int(parts[2])
+    except ValueError:
+        return None
+    user = db.execute(
+        "SELECT id FROM users WHERE id=? AND telegram_id=?",
+        (user_id, str(telegram_user_id)),
+    ).fetchone()
+    if not user:
+        return None
+
+    purchase_id = "legacy_" + hashlib.sha256(charge_id.encode()).hexdigest()[:32]
+    product = f"premium_{parts[1]}"
+    db.execute(
+        """INSERT OR IGNORE INTO star_purchases
+           (purchase_id,user_id,telegram_user_id,product,amount_stars,status)
+           VALUES (?,?,?,?,?,'pending')""",
+        (
+            purchase_id,
+            user_id,
+            str(telegram_user_id),
+            product,
+            PLANS[parts[1]]["stars"],
+        ),
+    )
+    db.commit()
+    return f"{product}:{purchase_id}"
+
+
+def _target_is_available(db, user_id, product, target_id):
+    if product in ("reveal_like", "icebreaker", "rewind_last") and not target_id:
+        return False
+    if product not in ("reveal_like", "icebreaker", "rewind_last"):
+        return True
+
+    target = db.execute(
+        "SELECT id FROM users WHERE id=? AND is_approved=1 AND is_blocked=0 "
+        "AND is_rejected=0 AND age>=18",
+        (target_id,),
+    ).fetchone()
+    if not target:
+        return False
+    blocked = db.execute(
+        "SELECT 1 FROM user_blocks WHERE (blocker_id=? AND blocked_id=?) "
+        "OR (blocker_id=? AND blocked_id=?)",
+        (user_id, target_id, target_id, user_id),
+    ).fetchone()
+    if blocked:
+        return False
+
+    if product == "reveal_like":
+        liked_user = db.execute(
+            "SELECT 1 FROM likes WHERE from_user=? AND to_user=?",
+            (target_id, user_id),
+        ).fetchone()
+        already_unlocked = db.execute(
+            "SELECT 1 FROM unlocked_likes WHERE user_id=? AND liker_id=?",
+            (user_id, target_id),
+        ).fetchone()
+        return bool(liked_user and not already_unlocked)
+    if product == "rewind_last":
+        latest = db.execute(
+            "SELECT skipped_id FROM skips WHERE user_id=? ORDER BY rowid DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        return bool(latest and latest[0] == target_id)
+    return True
+
+
+def _purchase_is_available(db, user, product, target_id):
+    user_id, is_premium, super_likes_left = user[:3]
+    if len(user) >= 7:
+        is_approved, is_blocked, is_rejected, age = user[3:7]
+        if not is_approved or is_blocked or is_rejected or age is None or age < 18:
+            return False
+    if product == "boost_30m" and is_premium:
+        return False
+    if product == "reveal_like" and is_premium:
+        return False
+    if product == "icebreaker" and (is_premium or super_likes_left > 0):
+        return False
+    if product == "icebreaker" and db.execute(
+        "SELECT 1 FROM star_purchases WHERE user_id=? AND product='icebreaker' "
+        "AND status IN ('awaiting_note','note_ready') LIMIT 1",
+        (user_id,),
+    ).fetchone():
+        return False
+    return _target_is_available(db, user_id, product, target_id)
+
+
+def _load_purchase(db, payload, telegram_user_id, require_pending=False):
+    product, purchase_id = _parts(payload)
+    if not product:
+        return None
+    row = db.execute(
+        """SELECT purchase_id, user_id, telegram_user_id, product, target_id,
+                  amount_stars, status, note, paid_at
+           FROM star_purchases WHERE purchase_id=?""",
+        (purchase_id,),
+    ).fetchone()
+    if not row:
+        return None
+    keys = (
+        "purchase_id", "user_id", "telegram_user_id", "product", "target_id",
+        "amount_stars", "status", "note", "paid_at",
+    )
+    purchase = dict(zip(keys, row))
+    if (
+        purchase["product"] != product
+        or purchase["telegram_user_id"] != str(telegram_user_id)
+        or purchase["amount_stars"] != STAR_PRODUCTS[product]["stars"]
+        or (require_pending and purchase["status"] != "pending")
+    ):
+        return None
+    return purchase
+
+
+async def send_star_invoice(user_id, title, payload, amount_stars, target_id=None, bot=None):
+    """Create a server-tracked Stars purchase and send its single-use invoice."""
+    product = payload
+    details = STAR_PRODUCTS.get(product)
+    if not details or amount_stars != details["stars"]:
+        raise ValueError("Invalid Stars product or amount.")
+
+    telegram_user_id = str(user_id)
+    db = get_conn()
+    try:
+        user = db.execute(
+            """SELECT id, is_premium, super_likes_left, is_approved,
+                      is_blocked, is_rejected, age
+               FROM users WHERE telegram_id=?""",
+            (telegram_user_id,),
+        ).fetchone()
+        if not user:
+            raise ValueError("A Vibely profile is required for this purchase.")
+
+        if product == "rewind_last":
+            latest = db.execute(
+                "SELECT skipped_id FROM skips WHERE user_id=? ORDER BY rowid DESC LIMIT 1",
+                (user[0],),
+            ).fetchone()
+            target_id = latest[0] if latest else None
+        if not _purchase_is_available(db, user, product, target_id):
+            raise ValueError("This purchase is no longer available.")
+
+        purchase_id = uuid4().hex
+        invoice_payload = f"{product}:{purchase_id}"
+        db.execute(
+            """INSERT INTO star_purchases
+               (purchase_id, user_id, telegram_user_id, product, target_id,
+                amount_stars, status)
+               VALUES (?,?,?,?,?,?, 'pending')""",
+            (
+                purchase_id, user[0], telegram_user_id, product, target_id,
+                amount_stars,
+            ),
+        )
+        db.commit()
+
+        if bot is None:
+            from main import bot_app
+            bot = bot_app.bot if bot_app else None
+        if bot is None:
+            raise RuntimeError("Telegram bot is unavailable for Stars payments.")
+
+        await bot.send_invoice(
+            chat_id=telegram_user_id,
+            title=title,
+            description=details["desc"],
+            payload=invoice_payload,
+            currency="XTR",
+            prices=[{"label": title, "amount": amount_stars}],
+            provider_token="",
+        )
+        return invoice_payload
+    finally:
+        db.close()
+
+
+def validate_star_checkout(payload, telegram_user_id, currency, total_amount, db):
+    purchase = _load_purchase(db, payload, telegram_user_id, require_pending=True)
+    if not purchase or currency != "XTR" or total_amount != purchase["amount_stars"]:
+        return None
+    user = db.execute(
+        """SELECT id, is_premium, super_likes_left, is_approved,
+                  is_blocked, is_rejected, age
+           FROM users WHERE id=? AND telegram_id=?""",
+        (purchase["user_id"], str(telegram_user_id)),
+    ).fetchone()
+    if not user or not _purchase_is_available(
+        db, user, purchase["product"], purchase["target_id"]
+    ):
+        return None
+    return purchase
+
+
+def activate_boost(user_id, db, purchase_id=None):
+    if purchase_id:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        current = db.execute(
+            "SELECT MAX(expires_at) FROM boost_grants "
+            "WHERE user_id=? AND expires_at > datetime('now')",
+            (user_id,),
+        ).fetchone()
+        base = now
+        if current and current[0]:
+            try:
+                active_until = datetime.strptime(current[0], "%Y-%m-%d %H:%M:%S")
+                if active_until > base:
+                    base = active_until
+            except ValueError:
+                pass
+        expires_at = (base + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+        db.execute(
+            "INSERT OR IGNORE INTO boost_grants (purchase_id, user_id, expires_at) "
+            "VALUES (?,?,?)",
+            (purchase_id, user_id, expires_at),
+        )
+        row = db.execute(
+            "SELECT expires_at FROM boost_grants WHERE purchase_id=?",
+            (purchase_id,),
+        ).fetchone()
+        return row[0] if row else expires_at
+    expires_at = (
+        datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=30)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    db.execute("UPDATE users SET boosted_until=? WHERE id=?", (expires_at, user_id))
+    db.commit()
+    return expires_at
+
+
+def _grant_premium(purchase, db):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    existing = db.execute(
+        "SELECT premium_until FROM premium_grants WHERE purchase_id=?",
+        (purchase["purchase_id"],),
+    ).fetchone()
+    if existing:
+        premium_until = existing[0]
+    else:
+        plan = purchase["product"].removeprefix("premium_")
+        current = db.execute(
+            "SELECT premium_until FROM users WHERE id=?",
+            (purchase["user_id"],),
+        ).fetchone()
+        base = now
+        if current and current[0]:
+            try:
+                active_until = datetime.strptime(current[0], "%Y-%m-%d %H:%M:%S")
+                if active_until > now:
+                    base = active_until
+            except ValueError:
+                pass
+        premium_until = (base + timedelta(days=PLANS[plan]["days"])).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO premium_grants (purchase_id,user_id,premium_until) "
+            "VALUES (?,?,?)",
+            (purchase["purchase_id"], purchase["user_id"], premium_until),
+        )
+        row = db.execute(
+            "SELECT premium_until FROM premium_grants WHERE purchase_id=?",
+            (purchase["purchase_id"],),
+        ).fetchone()
+        premium_until = row[0] if row else premium_until
+
+    db.execute(
+        """UPDATE users SET is_premium=1,
+                  premium_until=CASE WHEN premium_until > ? THEN premium_until ELSE ? END,
+                  super_likes_left=999999, daily_swipes=999999
+           WHERE id=?""",
+        (premium_until, premium_until, purchase["user_id"]),
+    )
+    return premium_until
+
+
+def handle_successful_payment(
+    telegram_user_id, payload, charge_id, currency, total_amount, db
+):
+    """Record and idempotently fulfill a validated Stars payment."""
+    purchase = _load_purchase(db, payload, telegram_user_id)
+    if (
+        not purchase
+        or not charge_id
+        or currency != "XTR"
+        or total_amount != purchase["amount_stars"]
+        or purchase["status"] not in ("pending", "awaiting_note")
+    ):
+        return None
+
+    old_charge = db.execute(
+        "SELECT purchase_id, telegram_user_id, amount_stars, currency "
+        "FROM telegram_star_payments WHERE charge_id=?",
+        (charge_id,),
+    ).fetchone()
+    if old_charge and old_charge != (
+        purchase["purchase_id"], str(telegram_user_id), total_amount, currency
+    ):
+        print(f"[PAYMENT] charge id does not match purchase {purchase['purchase_id']}")
+        return None
+    other_charge = db.execute(
+        "SELECT charge_id FROM telegram_star_payments WHERE purchase_id=?",
+        (purchase["purchase_id"],),
+    ).fetchone()
+    if other_charge and other_charge[0] != charge_id:
+        print(f"[PAYMENT] purchase {purchase['purchase_id']} already has another charge")
+        return None
+
+    db.begin()
+    db.execute(
+        """INSERT OR IGNORE INTO telegram_star_payments
+           (charge_id, purchase_id, user_id, telegram_user_id, amount_stars, currency)
+           VALUES (?,?,?,?,?,?)""",
+        (
+            charge_id, purchase["purchase_id"], purchase["user_id"],
+            str(telegram_user_id), total_amount, currency,
+        ),
+    )
+
+    if purchase["status"] == "pending":
+        if purchase["product"].startswith("premium_"):
+            premium_until = _grant_premium(purchase, db)
+            purchase["premium_until"] = premium_until
+        elif purchase["product"] == "boost_30m":
+            purchase["boost_expires_at"] = activate_boost(
+                purchase["user_id"], db, purchase["purchase_id"]
+            )
+        elif purchase["product"] == "reveal_like":
+            db.execute(
+                "INSERT OR IGNORE INTO unlocked_likes (user_id,liker_id,purchase_id) "
+                "VALUES (?,?,?)",
+                (purchase["user_id"], purchase["target_id"], purchase["purchase_id"]),
+            )
+        elif purchase["product"] == "rewind_last":
+            db.execute(
+                "DELETE FROM skips WHERE user_id=? AND skipped_id=?",
+                (purchase["user_id"], purchase["target_id"]),
+            )
+        elif purchase["product"] == "icebreaker":
+            db.execute(
+                "UPDATE star_purchases SET status='awaiting_note', "
+                "paid_at=datetime('now') WHERE purchase_id=? AND status='pending'",
+                (purchase["purchase_id"],),
+            )
+
+        if purchase["product"] != "icebreaker":
+            db.execute(
+                "UPDATE star_purchases SET status='completed', "
+                "paid_at=CASE WHEN paid_at='' THEN datetime('now') ELSE paid_at END "
+                "WHERE purchase_id=? AND status='pending'",
+                (purchase["purchase_id"],),
+            )
+        else:
+            purchase["status"] = "awaiting_note"
+    db.commit()
+
+    if purchase["product"].startswith("premium_") and "premium_until" not in purchase:
+        row = db.execute(
+            "SELECT premium_until FROM premium_grants WHERE purchase_id=?",
+            (purchase["purchase_id"],),
+        ).fetchone()
+        if row:
+            purchase["premium_until"] = row[0]
+    if purchase["product"] != "icebreaker":
+        purchase["status"] = "completed"
+    return purchase
 
 
 @router.post("/payment/invoice/{plan}")
@@ -22,79 +456,14 @@ async def create_invoice(plan: str, request: Request, current_user=Depends(get_c
         return JSONResponse({"error": "invalid_plan"}, status_code=400)
     if not current_user.telegram_id:
         return JSONResponse({"error": "telegram_required"}, status_code=400)
-    p = PLANS[plan]
     try:
-        from main import bot_app
-        if not bot_app:
-            return JSONResponse({"error": "bot_unavailable"}, status_code=503)
-        await bot_app.bot.send_invoice(
-            chat_id=current_user.telegram_id,
-            title=p["title"],
-            description=p["desc"],
-            payload=f"premium:{plan}:{current_user.id}",
-            currency="XTR",
-            prices=[{"label": p["title"], "amount": p["stars"]}],
-            provider_token="",
+        await send_star_invoice(
+            current_user.telegram_id,
+            PLANS[plan]["title"],
+            f"premium_{plan}",
+            PLANS[plan]["stars"],
         )
         return JSONResponse({"ok": True})
     except Exception as e:
         print(f"[PAYMENT] invoice error: {e}")
         return JSONResponse({"error": "Payment unavailable. Please try again."}, status_code=500)
-
-
-async def handle_successful_payment(tg_id: str, payload: str, db):
-    """Called from bot on successful Stars payment."""
-    parts = payload.split(":")
-    if len(parts) < 3 or parts[0] != "premium":
-        return
-    plan = parts[1]
-    if plan not in PLANS:
-        return
-    days = PLANS[plan]["days"]
-    now = datetime.utcnow()
-    base = now
-    row = db.execute("SELECT premium_until FROM users WHERE telegram_id=?", (tg_id,)).fetchone()
-    if row and row[0]:
-        try:
-            existing = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
-            if existing > now:
-                # Early renewal: stack the new days on top of remaining time
-                # instead of overwriting and losing paid days.
-                base = existing
-        except ValueError:
-            pass
-    premium_until = (base + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-    db.execute(
-        "UPDATE users SET is_premium=1, premium_until=?, super_likes_left=999999, "
-        "daily_swipes=999999 WHERE telegram_id=?",
-        (premium_until, tg_id),
-    )
-    db.commit()
-
-    # Notify admin
-    try:
-        admin_tg_id = os.getenv("ADMIN_TG_ID", "")
-        admin_bot_token = os.getenv("ADMIN_BOT_TOKEN", "") or os.getenv("TELEGRAM_BOTS_KEY", "")
-        if admin_tg_id and admin_bot_token:
-            row = db.execute("SELECT name, age, city FROM users WHERE telegram_id=?", (tg_id,)).fetchone()
-            name = row[0] if row else "Unknown"
-            age = row[1] if row else "-"
-            city = row[2] if row else "-"
-            plan_title = PLANS[plan]["title"]
-            stars = PLANS[plan]["stars"]
-            text = (
-                f"💰 <b>New Premium Purchase!</b>\n\n"
-                f"👤 {esc(name)}, {age} — {esc(city)}\n"
-                f"📦 Plan: {plan_title}\n"
-                f"⭐ Stars: {stars}\n"
-                f"📅 Active until: {premium_until[:10]}\n"
-                f"🆔 Telegram ID: {tg_id}"
-            )
-            import httpx
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(
-                    f"https://api.telegram.org/bot{admin_bot_token}/sendMessage",
-                    json={"chat_id": admin_tg_id, "text": text, "parse_mode": "HTML"},
-                )
-    except Exception as e:
-        print(f"[PAYMENT] admin notify failed: {e}")

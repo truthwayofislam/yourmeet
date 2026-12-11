@@ -119,7 +119,13 @@ def _get_feed(db, user, limit=10):
                 WHERE id NOT IN ({placeholders})
                 {age_sql}
                 AND is_blocked=0 AND is_rejected=0 AND is_approved=1
-                ORDER BY CASE WHEN boosted_until > datetime('now') THEN 0 ELSE 1 END, RANDOM()
+                ORDER BY CASE
+                    WHEN boosted_until > datetime('now')
+                      OR id IN (
+                          SELECT user_id FROM boost_grants
+                          WHERE expires_at > datetime('now')
+                      )
+                    THEN 0 ELSE 1 END, RANDOM()
                 """,
             (*excluded, *age_params),
         ).fetchall()
