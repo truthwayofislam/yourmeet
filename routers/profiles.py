@@ -203,9 +203,23 @@ async def unmatch(match_id: int, db=Depends(get_db), current_user=Depends(get_cu
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if not ratelimit.allow(f"unmatch:{current_user.id}", 30, 60):
         return JSONResponse({"error": "rate_limited"}, status_code=429)
+    match = db.execute(
+        "SELECT user1_id, user2_id FROM matches "
+        "WHERE id=? AND (user1_id=? OR user2_id=?)",
+        (match_id, current_user.id, current_user.id),
+    ).fetchone()
+    if not match:
+        return JSONResponse({"ok": True})
+    other_id = match[1] if match[0] == current_user.id else match[0]
     db.execute(
         "DELETE FROM matches WHERE id=? AND (user1_id=? OR user2_id=?)",
         (match_id, current_user.id, current_user.id),
+    )
+    db.execute(
+        "UPDATE chat_sessions SET is_active=0 WHERE "
+        "((user1_id=? AND user2_id=?) OR (user1_id=? AND user2_id=?)) "
+        "AND is_active=1",
+        (current_user.id, other_id, other_id, current_user.id),
     )
     db.commit()
     return JSONResponse({"ok": True})
@@ -222,6 +236,12 @@ async def block_user(target_id: int, db=Depends(get_db), current_user=Depends(ge
     db.execute("INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id) VALUES (?,?)", (current_user.id, target_id))
     # Remove any existing match so the blocked user is no longer reachable
     db.execute("DELETE FROM matches WHERE (user1_id=? AND user2_id=?) OR (user1_id=? AND user2_id=?)", (current_user.id, target_id, target_id, current_user.id))
+    db.execute(
+        "UPDATE chat_sessions SET is_active=0 WHERE "
+        "((user1_id=? AND user2_id=?) OR (user1_id=? AND user2_id=?)) "
+        "AND is_active=1",
+        (current_user.id, target_id, target_id, current_user.id),
+    )
     db.commit()
     log_audit(str(getattr(current_user, "telegram_id", "")), "block_user", target_id)
     return JSONResponse({"ok": True})
@@ -243,9 +263,17 @@ async def who_liked_you(db=Depends(get_db), current_user=Depends(get_current_use
     if not current_user.is_premium:
         return JSONResponse({"error": "premium_required"}, status_code=403)
     rows = db.execute(
-        "SELECT DISTINCT from_user FROM likes WHERE to_user=? AND from_user NOT IN "
-        "(SELECT blocked_id FROM user_blocks WHERE blocker_id=?)",
-        (current_user.id, current_user.id),
+        """SELECT DISTINCT l.from_user FROM likes l
+           JOIN users u ON u.id=l.from_user
+           WHERE l.to_user=?
+             AND u.is_approved=1 AND u.is_blocked=0
+             AND u.is_rejected=0 AND u.age>=18
+             AND NOT EXISTS (
+                 SELECT 1 FROM user_blocks b
+                 WHERE (b.blocker_id=? AND b.blocked_id=l.from_user)
+                    OR (b.blocker_id=l.from_user AND b.blocked_id=?)
+             )""",
+        (current_user.id, current_user.id, current_user.id),
     ).fetchall()
     out = []
     for (uid,) in rows:
@@ -275,7 +303,9 @@ async def view_profile(user_id: int, request: Request, db=Depends(get_db), curre
     u = row_to_user(row)
     # Only approved (visible) profiles may be fetched — banned/rejected/pending
     # profiles must not be enumerable by ID. Own profile stays viewable.
-    if user_id != current_user.id and not u.is_approved:
+    if user_id != current_user.id and (
+        not u.is_approved or u.is_blocked or u.is_rejected or not u.age or u.age < 18
+    ):
         return JSONResponse({"error": "not_found"}, status_code=404)
     # Track profile views
     db.execute("INSERT INTO user_views (viewer_id, viewed_id) VALUES (?,?)", (current_user.id, user_id))
