@@ -31,6 +31,13 @@ class LoggingConfigTests(unittest.TestCase):
             )
             operations = get_operations_logger()
             errors = get_error_logger()
+            error_console = next(
+                handler
+                for handler in errors.handlers
+                if isinstance(handler, logging.StreamHandler)
+                and not isinstance(handler, CappedRotatingFileHandler)
+            )
+            error_console.setStream(io.StringIO())
 
             for index in range(80):
                 operations.info("database operation=read count=%d", index)
@@ -76,6 +83,49 @@ class LoggingConfigTests(unittest.TestCase):
             self.assertNotIn("sensitive-message-body", output.getvalue())
             self.assertIn("details were not emitted", output.getvalue())
             handler.close()
+
+    def test_application_records_reach_console_and_rotating_files(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+                configure_logging(
+                    directory=tempdir,
+                    total_cap_bytes=4096,
+                    file_max_bytes=1024,
+                    backup_count=1,
+                )
+                get_operations_logger().info("feature store initialized")
+                get_operations_logger().info(
+                    "database operation=SELECT backend=local"
+                )
+                get_error_logger().error(
+                    "profile route failed error_type=ValueError"
+                )
+                get_error_logger().warning(
+                    "admin bot transient error error_type=NetworkError"
+                )
+                for logger in (get_operations_logger(), get_error_logger()):
+                    for handler in logger.handlers:
+                        handler.flush()
+
+            readwrite_log = Path(tempdir, "vibely-readwrite.log").read_text()
+            error_log = Path(tempdir, "vibely-error.log").read_text()
+            self.assertEqual(stdout.getvalue().count("feature store initialized"), 1)
+            self.assertNotIn("database operation=SELECT", stdout.getvalue())
+            self.assertIn("database operation=SELECT", readwrite_log)
+            self.assertIn("feature store initialized", readwrite_log)
+            self.assertIn("profile route failed", stderr.getvalue())
+            self.assertEqual(stderr.getvalue().count("profile route failed"), 1)
+            self.assertIn("profile route failed", error_log)
+            self.assertIn("admin bot transient error", stderr.getvalue())
+            self.assertIn("admin bot transient error", error_log)
+            self.assertNotIn("profile route failed", stdout.getvalue())
+
+            for logger in (get_operations_logger(), get_error_logger()):
+                for handler in list(logger.handlers):
+                    logger.removeHandler(handler)
+                    handler.close()
 
     def test_database_error_logs_exclude_sql_text_and_bound_parameters(self):
         with tempfile.TemporaryDirectory() as tempdir:

@@ -113,14 +113,23 @@ class CappedRotatingFileHandler(RotatingFileHandler):
             pass
 
 
-def _logger(name, handler, level):
+class _DatabaseConsoleFilter(logging.Filter):
+    def filter(self, record):
+        return not (
+            record.name == "vibely.operations"
+            and record.getMessage().startswith("database operation=")
+        )
+
+
+def _logger(name, handlers, level):
     logger = logging.getLogger(name)
     logger.setLevel(level)
     logger.propagate = False
     for existing in list(logger.handlers):
         logger.removeHandler(existing)
         existing.close()
-    logger.addHandler(handler)
+    for handler in handlers:
+        logger.addHandler(handler)
     return logger
 
 
@@ -162,6 +171,9 @@ def configure_logging(
         max_bytes=file_max_bytes,
         backup_count=backup_count,
     )
+    operations_console = logging.StreamHandler(sys.stdout)
+    operations_console.addFilter(_DatabaseConsoleFilter())
+    errors_console = logging.StreamHandler(sys.stderr)
     formatter = logging.Formatter(
         "%(asctime)s %(levelname)s %(name)s %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%SZ",
@@ -169,8 +181,18 @@ def configure_logging(
     formatter.converter = time.gmtime
     readwrite_handler.setFormatter(formatter)
     error_handler.setFormatter(formatter)
-    _logger("vibely.operations", readwrite_handler, logging.INFO)
-    _logger("vibely.errors", error_handler, logging.ERROR)
+    operations_console.setFormatter(formatter)
+    errors_console.setFormatter(formatter)
+    _logger(
+        "vibely.operations",
+        [readwrite_handler, operations_console],
+        logging.INFO,
+    )
+    _logger(
+        "vibely.errors",
+        [error_handler, errors_console],
+        logging.WARNING,
+    )
     access_logger = logging.getLogger("uvicorn.access")
     access_logger.disabled = True
     access_logger.propagate = False

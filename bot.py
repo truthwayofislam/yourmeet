@@ -164,7 +164,7 @@ async def error_handler(update, context):
         return
     if isinstance(err, RetryAfter):
         return
-    print(f"[BOT] Error: {type(err).__name__}")
+    _ERROR_LOGGER.error("bot update failed error_type=%s", type(err).__name__)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

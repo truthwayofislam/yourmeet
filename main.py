@@ -20,12 +20,19 @@ from product import APP_NAME
 
 load_dotenv()
 
-from logging_config import configure_logging, get_error_logger
+from logging_config import (
+    configure_logging,
+    get_error_logger,
+    get_operations_logger,
+)
 
 try:
     configure_logging()
 except Exception as exc:
-    print(f"[LOGGING] managed file logging unavailable ({type(exc).__name__})")
+    get_error_logger().error(
+        "managed file logging unavailable error_type=%s",
+        type(exc).__name__,
+    )
 
 # Telegram file_ids are opaque tokens with no fixed length, but they always
 # consist of a single segment of base64url characters. This rejects anything
@@ -106,11 +113,16 @@ async def lifespan(app: FastAPI):
                 BotCommand("help", "Show all commands"),
             ])
         except Exception as e:
-            print(f"[BOT] set_my_commands failed: {type(e).__name__}")
+            get_error_logger().error(
+                "main bot command menu setup failed error_type=%s",
+                type(e).__name__,
+            )
         await bot_app.start()
-        print("[BOT] Webhook set")
+        get_operations_logger().info("main bot webhook set")
     else:
-        print("[BOT] Skipped — BOT_TOKEN or APP_URL missing")
+        get_operations_logger().warning(
+            "main bot webhook skipped because token or app URL is missing"
+        )
 
     if ADMIN_BOT_TOKEN and APP_URL:
         from admin_bot import build_admin_bot
@@ -146,11 +158,16 @@ async def lifespan(app: FastAPI):
                 BotCommand("auditlog", "Show recent admin actions"),
             ])
         except Exception as e:
-            print(f"[ADMIN BOT] set_my_commands failed: {type(e).__name__}")
+            get_error_logger().error(
+                "admin bot command menu setup failed error_type=%s",
+                type(e).__name__,
+            )
         await admin_bot_app.start()
-        print("[ADMIN BOT] Webhook set")
+        get_operations_logger().info("admin bot webhook set")
     else:
-        print("[ADMIN BOT] Skipped — ADMIN_BOT_TOKEN or APP_URL missing")
+        get_operations_logger().warning(
+            "admin bot webhook skipped because token or app URL is missing"
+        )
 
     scheduler = AsyncIOScheduler()
     scheduler.add_job(_cleanup_chats, "interval", minutes=1, misfire_grace_time=120, max_instances=1)
@@ -166,7 +183,7 @@ async def lifespan(app: FastAPI):
             max_instances=1,
         )
     scheduler.start()
-    print("[SCHEDULER] Started")
+    get_operations_logger().info("background scheduler started")
 
     yield
 
@@ -198,7 +215,10 @@ async def _cleanup_chats():
         await cleanup_expired_sessions(db)
         db.close()
     except Exception as e:
-        print(f"[SCHEDULER] cleanup_chats error: {type(e).__name__}")
+        get_error_logger().error(
+            "scheduled chat cleanup failed error_type=%s",
+            type(e).__name__,
+        )
 
 
 async def _notify_missed_chats():
@@ -208,7 +228,10 @@ async def _notify_missed_chats():
         await notify_missed_chats(db)
         db.close()
     except Exception as e:
-        print(f"[SCHEDULER] notify_missed_chats error: {type(e).__name__}")
+        get_error_logger().error(
+            "scheduled missed-chat notification failed error_type=%s",
+            type(e).__name__,
+        )
 
 
 async def _notify_chat_extensions():
@@ -218,7 +241,10 @@ async def _notify_chat_extensions():
         db = get_conn()
         await notify_expiring_sessions(db)
     except Exception as e:
-        print(f"[SCHEDULER] notify_chat_extensions error: {type(e).__name__}")
+        get_error_logger().error(
+            "scheduled chat-extension notification failed error_type=%s",
+            type(e).__name__,
+        )
     finally:
         if db:
             db.close()
@@ -262,7 +288,10 @@ async def _expire_premium():
             except Exception:
                 pass
     except Exception as e:
-        print(f"[SCHEDULER] expire_premium error: {type(e).__name__}")
+        get_error_logger().error(
+            "scheduled premium expiry failed error_type=%s",
+            type(e).__name__,
+        )
 
 
 # docs/redoc/openapi disabled: FastAPI exposes them publicly by default, which
@@ -367,7 +396,10 @@ async def proxy_photo(file_id: str, request: Request, db=Depends(get_db)):
                 img = await client.get(f"https://api.telegram.org/file/bot{token}/{file_path}")
                 return Response(content=img.content, media_type="image/jpeg")
     except Exception as e:
-        print(f"[PHOTO] proxy error: {type(e).__name__}")
+        get_error_logger().error(
+            "photo proxy failed error_type=%s",
+            type(e).__name__,
+        )
     return Response(status_code=404)
 
 

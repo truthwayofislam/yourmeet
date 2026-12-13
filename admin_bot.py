@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import logging
 import threading
 from datetime import datetime, timedelta
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -13,6 +14,7 @@ from telegram.ext import (
 ADMIN_BOT_TOKEN = os.getenv("ADMIN_BOT_TOKEN", "")
 ADMIN_TG_ID = os.getenv("ADMIN_TG_ID", "").strip()
 APP_URL = os.getenv("APP_URL", "")
+_ERROR_LOGGER = logging.getLogger("vibely.errors")
 
 from textsafe import esc
 
@@ -57,12 +59,21 @@ async def admin_error_handler(update, context):
     from telegram.error import TimedOut, NetworkError, RetryAfter
     err = context.error
     if isinstance(err, (TimedOut, NetworkError)):
-        print(f"[ADMIN BOT] Transient error ignored: {type(err).__name__}")
+        _ERROR_LOGGER.warning(
+            "admin bot transient error error_type=%s",
+            type(err).__name__,
+        )
         return
     if isinstance(err, RetryAfter):
-        print(f"[ADMIN BOT] Rate limited, retry after {err.retry_after}s")
+        _ERROR_LOGGER.warning(
+            "admin bot rate limited retry_after=%s",
+            err.retry_after,
+        )
         return
-    print(f"[ADMIN BOT] Unhandled error: {type(err).__name__}")
+    _ERROR_LOGGER.error(
+        "admin bot update failed error_type=%s",
+        type(err).__name__,
+    )
 
 
 def _is_admin(update: Update) -> bool:
