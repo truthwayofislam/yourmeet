@@ -1,5 +1,6 @@
 import os
 import json
+import logging
 import warnings
 warnings.filterwarnings("ignore", message=".*per_message=False.*", category=UserWarning)
 
@@ -35,8 +36,10 @@ LANGUAGE_OPTIONS = [
 (
     SETUP_NAME, SETUP_AGE, SETUP_GENDER, SETUP_GENDER_CUSTOM,
     SETUP_PREFERENCES, SETUP_CITY, SETUP_BIO, SETUP_DATING_INTENT,
-    SETUP_PHOTO,
-) = range(9)
+    SETUP_VIBE, SETUP_PHOTO,
+) = range(10)
+
+_ERROR_LOGGER = logging.getLogger("vibely.errors")
 
 
 class PrivateCallbackQueryHandler(CallbackQueryHandler):
@@ -87,6 +90,7 @@ def build_bot() -> Application:
             SETUP_CITY:          [MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_city)],
             SETUP_BIO:           [MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_bio)],
             SETUP_DATING_INTENT: [PrivateCallbackQueryHandler(setup_dating_intent, pattern=r"^di:")],
+            SETUP_VIBE: [PrivateCallbackQueryHandler(setup_vibe_answer, pattern=r"^vibeonboard:")],
             SETUP_PHOTO:         [
                 MessageHandler(filters.PHOTO & PRIV, setup_photo),
                 # Text at the photo step must NOT fall through to chat routing
@@ -138,6 +142,9 @@ def build_bot() -> Application:
     app.add_handler(PrivateCallbackQueryHandler(cb_block_user, pattern=r"^blockuser:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_chat_match, pattern=r"^chat_match:"))
     app.add_handler(PrivateCallbackQueryHandler(
+        cb_chat_feedback, pattern=r"^chatfeedback:(?:awkward|grateful):\d+$"
+    ))
+    app.add_handler(PrivateCallbackQueryHandler(
         cb_chat_purchase, pattern=r"^chatpay:(?:30|unlimited):\d+$"
     ))
     app.add_handler(CommandHandler("about", cmd_about, filters=PRIV))
@@ -151,14 +158,13 @@ def build_bot() -> Application:
 
 
 async def error_handler(update, context):
-    import traceback
     from telegram.error import TimedOut, NetworkError, RetryAfter
     err = context.error
     if isinstance(err, (TimedOut, NetworkError)):
         return
     if isinstance(err, RetryAfter):
         return
-    print(f"[BOT] Error: {traceback.format_exc()}")
+    print(f"[BOT] Error: {type(err).__name__}")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -182,7 +188,7 @@ async def touch_user_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         db.commit()
     except Exception as e:
-        print(f"[ACTIVITY] last_active update failed for {actor.id}: {e}")
+        print(f"[ACTIVITY] last_active update failed for {actor.id}: {type(e).__name__}")
     finally:
         if db:
             db.close()
@@ -403,6 +409,8 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
         reply_markup=keyboard,
     )
+    if user.is_approved:
+        _prefetch_candidates(user)
     ctx.user_data["last_keyboard_msg_id"] = sent.message_id
     await _track_bot_message(ctx, sent.message_id)
     return ConversationHandler.END
@@ -556,7 +564,7 @@ def _save_setup_data(tg_id: str, msg_id=None, data=None):
         db.commit()
         db.close()
     except Exception as e:
-        print(f"[SETUP] save failed: {e}")
+        print(f"[SETUP] save failed: {type(e).__name__}")
 
 
 async def _edit_setup_msg(ctx, chat_id, tg_id, text, parse_mode=None, reply_markup=None):
@@ -809,16 +817,125 @@ async def setup_dating_intent(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Please choose one of the listed options.")
         return SETUP_DATING_INTENT
     tg_id = str(update.effective_user.id)
-    s = await _get_setup_data(tg_id)
-    d = s["data"]
+    user = _get_user(tg_id)
+    lang = (getattr(user, "language", "") if user else "") or _lang(update)
+    setup_data = await _get_setup_data(tg_id)
+    d = setup_data["data"]
     d["dating_intent"] = intent
     _save_setup_data(tg_id, data=d)
-    await _edit_setup_msg(
-        ctx, update.effective_chat.id, tg_id,
-        "Almost done! Send a profile photo to finish setting up your profile.",
-        parse_mode="HTML",
+    try:
+        from feature_store import get_feature_store
+        from vibe_matching import ONBOARDING_QUESTIONS, question_records
+        get_feature_store().seed_profile_vibe_questions(question_records())
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "onboarding vibe catalog unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        await _edit_setup_msg(
+            ctx,
+            update.effective_chat.id,
+            tg_id,
+            s(lang, "vibe_unavailable"),
+        )
+        return SETUP_PHOTO
+
+    await _show_onboarding_vibe_question(
+        ctx, update.effective_chat.id, tg_id, lang, ONBOARDING_QUESTIONS[0]
     )
-    return SETUP_PHOTO
+    return SETUP_VIBE
+
+
+async def _show_onboarding_vibe_question(ctx, chat_id, tg_id, lang, question):
+    from vibe_matching import answer_options, question_prompt_key
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            option["button"],
+            callback_data=f"vibeonboard:{question['question_id']}:{option['key']}",
+        )
+        for option in answer_options(question["question_id"])
+    ]])
+    await _edit_setup_msg(
+        ctx,
+        chat_id,
+        tg_id,
+        s(lang, question_prompt_key(question["question_id"])),
+        reply_markup=keyboard,
+    )
+
+
+async def setup_vibe_answer(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    parts = query.data.split(":")
+    if len(parts) != 3:
+        await query.answer("That answer is no longer available.", show_alert=True)
+        return SETUP_VIBE
+    _, question_id, answer_key = parts
+    tg_id = str(update.effective_user.id)
+    user = _get_user(tg_id)
+    lang = (getattr(user, "language", "") if user else "") or _lang(update)
+    from vibe_matching import (
+        ONBOARDING_QUESTIONS,
+        answer_tags,
+        get_question,
+    )
+    question = get_question(question_id)
+    if not user or not question:
+        await query.answer("Please restart profile setup.", show_alert=True)
+        return ConversationHandler.END
+    try:
+        tags = answer_tags(question_id, answer_key)
+    except ValueError:
+        await query.answer("That answer is no longer available.", show_alert=True)
+        return SETUP_VIBE
+    try:
+        from feature_store import get_feature_store
+        store = get_feature_store()
+        store.save_profile_vibe_answer(
+            user.id,
+            question_id,
+            question["version"],
+            answer_key,
+            tags,
+            event_id=f"tg:{query.id}",
+        )
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "onboarding vibe answer unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        await query.answer(s(lang, "vibe_unavailable"), show_alert=True)
+        await _edit_setup_msg(
+            ctx,
+            update.effective_chat.id,
+            tg_id,
+            s(lang, "vibe_unavailable"),
+        )
+        return SETUP_PHOTO
+
+    await query.answer()
+    question_index = next(
+        index for index, item in enumerate(ONBOARDING_QUESTIONS)
+        if item["question_id"] == question_id
+    )
+    next_index = question_index + 1
+    if next_index >= len(ONBOARDING_QUESTIONS):
+        await _edit_setup_msg(
+            ctx,
+            update.effective_chat.id,
+            tg_id,
+            s(lang, "vibe_all_done"),
+        )
+        return SETUP_PHOTO
+    await _show_onboarding_vibe_question(
+        ctx,
+        update.effective_chat.id,
+        tg_id,
+        lang,
+        ONBOARDING_QUESTIONS[next_index],
+    )
+    return SETUP_VIBE
 
 
 async def setup_photo_remind(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -856,7 +973,7 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if uploaded != main_file_id:
             admin_file_id = uploaded
     except Exception as e:
-        print(f"[SETUP] storage upload failed: {e}")
+        print(f"[SETUP] storage upload failed: {type(e).__name__}")
     file_id = main_file_id
 
     s = await _get_setup_data(tg_id)
@@ -943,6 +1060,7 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     db.commit()
     db.close()
+    _invalidate_profile_cache(user_id)
 
     ref_id = d.get("pending_ref") or ctx.user_data.get("pending_ref")
     if ref_id:
@@ -954,7 +1072,7 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             # Review cards are sent by the ADMIN bot — prefer its own file_id.
             await send_for_review(user_id, name, age, gender, city, admin_file_id or file_id)
     except Exception as e:
-        print(f"[SETUP] admin notify failed: {e}")
+        print(f"[SETUP] admin notify failed: {type(e).__name__}")
 
     if resubmit:
         sent = await ctx.bot.send_message(
@@ -1006,104 +1124,133 @@ async def cmd_browse(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await _track_bot_message(ctx, sent.message_id)
         return
 
+    _prefetch_candidates(user)
     await _send_next_profile(update.message, user, ctx)
 
 
-async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
-    from database import get_conn, row_to_user, USER_COLS
-    db = get_conn()
-    lang = getattr(user, "language", "en") or "en"
+def _feature_store():
+    from feature_store import get_feature_store
+    return get_feature_store()
 
-    if ctx:
-        await _cleanup_chat(ctx, message.chat_id)
 
-    # Reset swipes if new day
-    from datetime import date
-    today = str(date.today())
-    if getattr(user, "swipes_reset_date", "") != today:
-        limit = 999999 if user.is_premium else 30
-        db.execute(
-            "UPDATE users SET daily_swipes=?, super_likes_left=1, swipes_reset_date=? WHERE id=?",
-            (limit, today, user.id)
+def _trust_breakdown(user_id):
+    try:
+        store = _feature_store()
+        if not store.initialized:
+            return None
+        return store.get_trust_breakdown(user_id)
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "trust profile unavailable error_type=%s",
+            type(exc).__name__,
         )
-        db.commit()
-        user.__dict__["daily_swipes"] = limit
-        user.__dict__["super_likes_left"] = 1
+        return None
 
-    if not force_profile_id and not user.is_premium and user.daily_swipes <= 0:
-        db.close()
-        sent = await message.reply_text(s(lang, "swipes_over"))
-        if ctx:
-            ctx.user_data["last_keyboard_msg_id"] = sent.message_id
-            await _track_bot_message(ctx, sent.message_id)
-        return
 
-    import math
+def _invalidate_profile_cache(user_id):
+    try:
+        store = _feature_store()
+        if store.initialized:
+            store.invalidate_user_profile(user_id)
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "profile feature cache invalidation unavailable error_type=%s",
+            type(exc).__name__,
+        )
+
+
+def _invalidate_filter_cache(user_id):
+    try:
+        store = _feature_store()
+        if store.initialized:
+            store.invalidate_candidate_cache(user_id=user_id)
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "filter candidate cache invalidation unavailable error_type=%s",
+            type(exc).__name__,
+        )
+
+
+def _invalidate_interaction_cache(actor_id, target_id):
+    try:
+        store = _feature_store()
+        if store.initialized:
+            store.invalidate_interaction(actor_id, target_id)
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "interaction candidate cache invalidation unavailable error_type=%s",
+            type(exc).__name__,
+        )
+
+
+def _discover_candidate_profiles(db, user, limit=10):
+    from database import row_to_user, USER_COLS
+    from vibe_matching import cached_compatibility
+
     cols = ", ".join(USER_COLS)
-    liked = [r[0] for r in db.execute("SELECT to_user FROM likes WHERE from_user=?", (user.id,)).fetchall()]
-    skipped = [r[0] for r in db.execute("SELECT skipped_id FROM skips WHERE user_id=?", (user.id,)).fetchall()]
-    last_skip = db.execute(
-        "SELECT skipped_id FROM skips WHERE user_id=? ORDER BY rowid DESC LIMIT 1",
-        (user.id,),
-    ).fetchone()
-    can_rewind = bool(last_skip)
-    blocked = [r[0] for r in db.execute("SELECT blocked_id FROM user_blocks WHERE blocker_id=?", (user.id,)).fetchall()]
-    # Also hide profiles of users who blocked ME — they must not be swipable.
-    blocked_me = [r[0] for r in db.execute("SELECT blocker_id FROM user_blocks WHERE blocked_id=?", (user.id,)).fetchall()]
+    liked = [r[0] for r in db.execute(
+        "SELECT to_user FROM likes WHERE from_user=?", (user.id,)
+    ).fetchall()]
+    skipped = [r[0] for r in db.execute(
+        "SELECT skipped_id FROM skips WHERE user_id=?", (user.id,)
+    ).fetchall()]
+    blocked = [r[0] for r in db.execute(
+        "SELECT blocked_id FROM user_blocks WHERE blocker_id=?", (user.id,)
+    ).fetchall()]
+    blocked_me = [r[0] for r in db.execute(
+        "SELECT blocker_id FROM user_blocks WHERE blocked_id=?", (user.id,)
+    ).fetchall()]
     excluded = list(set(liked + skipped + blocked + blocked_me + [user.id]))
     placeholders = ",".join("?" * len(excluded))
-
     min_age = getattr(user, "min_age", 0) or 0
     max_age = getattr(user, "max_age", 0) or 0
-    max_distance = getattr(user, "max_distance", 0) or 0
-    age_sql = "AND age >= 18"
+    age_sql = "AND age>=18"
     age_params = ()
     if min_age and max_age:
-        age_sql = "AND age >= ? AND age <= ?"
+        age_sql += " AND age>=? AND age<=?"
         age_params = (min_age, max_age)
     elif min_age:
-        age_sql = "AND age >= ?"
+        age_sql += " AND age>=?"
         age_params = (min_age,)
     elif max_age:
-        age_sql = "AND age <= ?"
+        age_sql += " AND age<=?"
         age_params = (max_age,)
 
-    # Reciprocity tiering: boosted > already-likes-you > everyone else.
-    # People who liked you surfacing first directly raises match rate.
-    force_sql = "AND id=?" if force_profile_id else ""
     rows = db.execute(
         f"""SELECT {cols},
                    CASE
-                       WHEN boosted_until > datetime('now')
-                         OR id IN (SELECT user_id FROM boost_grants WHERE expires_at > datetime('now'))
+                       WHEN boosted_until>datetime('now')
+                         OR id IN (SELECT user_id FROM boost_grants
+                                   WHERE expires_at>datetime('now'))
                        THEN 0
-                       WHEN id IN (SELECT from_user FROM likes WHERE to_user=?) THEN 1
+                       WHEN id IN (SELECT from_user FROM likes WHERE to_user=?)
+                       THEN 1
                        ELSE 2
                    END AS discovery_priority,
-                   CASE WHEN last_active >= datetime('now','-72 hours')
+                   CASE WHEN last_active>=datetime('now','-72 hours')
                         THEN 0 ELSE 1 END AS activity_bucket
             FROM users
             WHERE id NOT IN ({placeholders})
-            {age_sql}
-            {force_sql}
-            AND is_blocked=0 AND is_rejected=0 AND is_approved=1
-            ORDER BY discovery_priority, activity_bucket, RANDOM()""",
-        (
-            user.id,
-            *excluded,
-            *age_params,
-            *((force_profile_id,) if force_profile_id else ()),
-        ),
+              {age_sql}
+              AND is_blocked=0 AND is_rejected=0 AND is_approved=1
+            ORDER BY discovery_priority,activity_bucket,RANDOM()""",
+        (user.id, *excluded, *age_params),
     ).fetchall()
-    liked_me = {r[0] for r in db.execute(
-        "SELECT from_user FROM likes WHERE to_user=?", (user.id,)
-    ).fetchall()}
-    db.close()
-
-    # Apply distance filter in Python
-    ranked_profiles = []
-    for r in rows:
-        candidate = row_to_user(r[:len(USER_COLS)])
+    store = _feature_store()
+    trust_scores = {}
+    if store.initialized:
+        try:
+            trust_scores = store.get_trust_scores(
+                [row_to_user(row[:len(USER_COLS)]).id for row in rows]
+            )
+        except Exception as exc:
+            _ERROR_LOGGER.error(
+                "candidate trust ranking unavailable error_type=%s",
+                type(exc).__name__,
+            )
+    ranked = []
+    for row in rows:
+        candidate = row_to_user(row[:len(USER_COLS)])
         if not is_compatible(
             user.gender,
             getattr(user, "interested_in", ""),
@@ -1117,25 +1264,267 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
             getattr(candidate, "max_age", 0),
         ):
             continue
+        max_distance = getattr(user, "max_distance", 0) or 0
         if max_distance and getattr(user, "lat", 0) and getattr(candidate, "lat", 0):
+            import math
             lat1, lng1 = user.lat, user.lng
             lat2, lng2 = candidate.lat, candidate.lng
             p1, p2 = math.radians(lat1), math.radians(lat2)
-            a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lng2 - lng1) / 2) ** 2
+            a = (
+                math.sin((p2 - p1) / 2) ** 2
+                + math.cos(p1) * math.cos(p2)
+                * math.sin(math.radians(lng2 - lng1) / 2) ** 2
+            )
             if 2 * 6371.0 * math.asin(math.sqrt(a)) > max_distance:
                 continue
+        score = (
+            cached_compatibility(store, user.id, candidate.id)[0]
+            if store.initialized else 0
+        )
         rank = discovery_rank(
-            r[-2],
-            r[-1],
+            row[-2],
+            row[-1],
             getattr(candidate, "last_active", ""),
             interest_overlap_count(
                 getattr(user, "interests", "[]"),
                 getattr(candidate, "interests", "[]"),
             ),
+            compatibility_score=score,
+            reachability_adjustment=trust_scores.get(
+                candidate.id, {}
+            ).get("reachability_adjustment", 0),
         )
-        ranked_profiles.append((rank, candidate))
+        ranked.append((rank, candidate))
+    ranked.sort(key=lambda item: item[0])
+    return [candidate for _, candidate in ranked[:limit]]
 
-    profile = min(ranked_profiles, key=lambda item: item[0])[1] if ranked_profiles else None
+
+def _candidate_cache_record(profile):
+    return {
+        "id": int(profile.id),
+        "name": profile.name or "",
+        "age": int(profile.age or 0),
+        "gender": profile.gender or "",
+        "city": profile.city or "",
+        "bio": profile.bio or "",
+        "interests": getattr(profile, "interests", "[]") or "[]",
+        "last_active": getattr(profile, "last_active", "") or "",
+        "is_verified": bool(profile.is_verified),
+    }
+
+
+def _prefetch_candidates(user):
+    from vibe_matching import VIBE_RULES_VERSION
+
+    store = _feature_store()
+    if store.initialized:
+        try:
+            cached = store.get_candidate_cache(user.id, VIBE_RULES_VERSION)
+            if cached:
+                return cached
+        except Exception as exc:
+            _ERROR_LOGGER.error(
+                "candidate cache read unavailable error_type=%s",
+                type(exc).__name__,
+            )
+    from database import get_conn
+    db = get_conn()
+    try:
+        profiles = _discover_candidate_profiles(db, user, limit=10)
+        records = [_candidate_cache_record(profile) for profile in profiles]
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "candidate prefetch unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        return []
+    finally:
+        db.close()
+    try:
+        store.cache_candidates(
+            user.id,
+            records,
+            ttl_seconds=300,
+            rules_version=VIBE_RULES_VERSION,
+        )
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "candidate cache write unavailable error_type=%s",
+            type(exc).__name__,
+        )
+    return records
+
+
+def _load_candidate_for_delivery(db, user_id, candidate_id):
+    from database import row_to_user, USER_COLS
+    from profile_privacy import can_access_profile
+
+    cols = ", ".join(USER_COLS)
+    viewer = row_to_user(db.execute(
+        f"SELECT {cols} FROM users WHERE id=?", (int(user_id),)
+    ).fetchone())
+    if (
+        not viewer
+        or not viewer.is_approved
+        or viewer.is_blocked
+        or viewer.is_rejected
+        or not viewer.age
+        or int(viewer.age) < 18
+    ):
+        return None, None
+    candidate = row_to_user(db.execute(
+        f"""SELECT {cols} FROM users
+            WHERE id=? AND age>=18 AND is_approved=1
+              AND is_blocked=0 AND is_rejected=0""",
+        (int(candidate_id),),
+    ).fetchone())
+    if not candidate or not can_access_profile(db, viewer.id, candidate.id):
+        return viewer, None
+    if db.execute(
+        "SELECT 1 FROM likes WHERE from_user=? AND to_user=?",
+        (viewer.id, candidate.id),
+    ).fetchone():
+        return viewer, None
+    if db.execute(
+        "SELECT 1 FROM skips WHERE user_id=? AND skipped_id=?",
+        (viewer.id, candidate.id),
+    ).fetchone():
+        return viewer, None
+    if not is_compatible(
+        viewer.gender,
+        getattr(viewer, "interested_in", ""),
+        candidate.gender,
+        getattr(candidate, "interested_in", ""),
+    ):
+        return viewer, None
+    if not candidate_accepts_age(
+        candidate.age,
+        getattr(viewer, "min_age", 0),
+        getattr(viewer, "max_age", 0),
+    ) or not candidate_accepts_age(
+        viewer.age,
+        getattr(candidate, "min_age", 0),
+        getattr(candidate, "max_age", 0),
+    ):
+        return viewer, None
+    max_distance = getattr(viewer, "max_distance", 0) or 0
+    if max_distance and viewer.lat and candidate.lat:
+        import math
+        p1, p2 = math.radians(viewer.lat), math.radians(candidate.lat)
+        a = (
+            math.sin((p2 - p1) / 2) ** 2
+            + math.cos(p1) * math.cos(p2)
+            * math.sin(math.radians(candidate.lng - viewer.lng) / 2) ** 2
+        )
+        if 2 * 6371.0 * math.asin(math.sqrt(a)) > max_distance:
+            return viewer, None
+    return viewer, candidate
+
+
+async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
+    from database import get_conn, row_to_user, USER_COLS
+    from swipe_quota import ensure_daily_quota
+    db = get_conn()
+    lang = getattr(user, "language", "en") or "en"
+
+    if ctx:
+        await _cleanup_chat(ctx, message.chat_id)
+
+    cols = ", ".join(USER_COLS)
+    fresh_user = row_to_user(db.execute(
+        f"SELECT {cols} FROM users WHERE id=?", (user.id,)
+    ).fetchone())
+    if (
+        not fresh_user
+        or not fresh_user.is_approved
+        or fresh_user.is_blocked
+        or fresh_user.is_rejected
+        or not fresh_user.photo
+    ):
+        db.close()
+        sent = await message.reply_text(s(lang, "not_approved_yet"))
+        if ctx:
+            ctx.user_data["last_keyboard_msg_id"] = sent.message_id
+            await _track_bot_message(ctx, sent.message_id)
+        return
+    user = fresh_user
+    quota = ensure_daily_quota(db, user.id)
+    user._data["daily_swipes"] = quota["included_remaining"]
+    user.__dict__["daily_swipes"] = quota["included_remaining"]
+    user._data["swipe_bonus_remaining"] = quota["bonus_remaining"]
+    user.__dict__["swipe_bonus_remaining"] = quota["bonus_remaining"]
+
+    if not force_profile_id and not quota["is_premium"] and quota["remaining"] <= 0:
+        db.close()
+        sent = await message.reply_text(s(lang, "swipes_over"))
+        if ctx:
+            ctx.user_data["last_keyboard_msg_id"] = sent.message_id
+            await _track_bot_message(ctx, sent.message_id)
+        return
+
+    last_skip = db.execute(
+        "SELECT skipped_id FROM skips WHERE user_id=? ORDER BY rowid DESC LIMIT 1",
+        (user.id,),
+    ).fetchone()
+    can_rewind = bool(last_skip)
+    profile = None
+    liked_me = False
+    if force_profile_id:
+        user, profile = _load_candidate_for_delivery(db, user.id, force_profile_id)
+    else:
+        from vibe_matching import VIBE_RULES_VERSION
+        store = _feature_store()
+        for refresh_attempt in range(2):
+            records = _prefetch_candidates(user)
+            if store.initialized:
+                try:
+                    while True:
+                        record = store.pop_candidate_cache(
+                            user.id, VIBE_RULES_VERSION
+                        )
+                        if record is None:
+                            break
+                        user_at_delivery, current_profile = _load_candidate_for_delivery(
+                            db, user.id, record["id"]
+                        )
+                        if user_at_delivery:
+                            user = user_at_delivery
+                        if current_profile:
+                            profile = current_profile
+                            break
+                except Exception as exc:
+                    _ERROR_LOGGER.error(
+                        "candidate cache consume unavailable error_type=%s",
+                        type(exc).__name__,
+                    )
+                    for record in records:
+                        user_at_delivery, current_profile = _load_candidate_for_delivery(
+                            db, user.id, record["id"]
+                        )
+                        if user_at_delivery:
+                            user = user_at_delivery
+                        if current_profile:
+                            profile = current_profile
+                            break
+            else:
+                for record in records:
+                    user_at_delivery, current_profile = _load_candidate_for_delivery(
+                        db, user.id, record["id"]
+                    )
+                    if user_at_delivery:
+                        user = user_at_delivery
+                    if current_profile:
+                        profile = current_profile
+                        break
+            if profile or refresh_attempt:
+                break
+
+    if profile:
+        liked_me = bool(db.execute(
+            "SELECT 1 FROM likes WHERE from_user=? AND to_user=?",
+            (profile.id, user.id),
+        ).fetchone())
+    db.close()
 
     if not profile:
         # Social proof: "app khali hai" wali feeling is the #1 churn reason
@@ -1184,8 +1573,11 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
         caption += f"\n🏷 {' · '.join(esc(str(i)[:30]) for i in interests[:3])}"
     if profile.is_verified:
         caption += "\n✅ Verified"
-    if profile.id in liked_me:
+    if liked_me:
         caption += "\n" + s(lang, "already_likes_you")
+    trust = _trust_breakdown(profile.id)
+    if trust:
+        caption += "\n\n" + s(lang, "trust_badge", score=trust["score"])
 
     # Signed, 1-hour profile web link for the card's "Full Profile" button
     profile_url = None
@@ -1194,20 +1586,16 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
             from main import make_profile_link
             profile_url = make_profile_link(user.id, profile.id)
         except Exception as e:
-            print(f"[BROWSE] profile link failed: {e}")
+            print(f"[BROWSE] profile link failed: {type(e).__name__}")
     keyboard = _browse_keyboard(profile.id, super_left, profile_url, can_rewind)
 
-    # Mystery Mode (Premium): hide the photo while active.
-    from datetime import datetime as _dt
-    mystery_active = False
-    try:
-        mu = getattr(profile, "mystery_until", "") or ""
-        mystery_active = bool(mu) and _dt.strptime(mu, "%Y-%m-%d %H:%M:%S") > _dt.utcnow()
-    except ValueError:
-        mystery_active = False
+    from profile_privacy import can_view_profile_photo
+    show_photo = can_view_profile_photo(
+        user.id, profile.id, getattr(profile, "mystery_until", "")
+    )
 
     try:
-        if mystery_active:
+        if not show_photo:
             sent = await message.reply_text(
                 caption + "\n\n" + s(lang, "mystery_hidden"),
                 parse_mode="HTML",
@@ -1409,7 +1797,7 @@ async def _notify_admin_report(bot, reporter, target_id, target_name, reason, co
         from telegram import Bot
         await Bot(token=admin_token).send_message(chat_id=admin_tg_id, text=text, parse_mode="HTML")
     except Exception as e:
-        print(f"[BOT] admin report notify failed: {e}")
+        print(f"[BOT] admin report notify failed: {type(e).__name__}")
 
 
 async def cb_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1422,19 +1810,14 @@ async def cb_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     slang = getattr(user, "language", "en") or "en"
     from database import get_conn
     db = get_conn()
-    # Skips consume the free daily quota too — "30 swipes" means like OR skip.
-    if not user.is_premium and user.daily_swipes <= 0:
-        db.close()
+    from swipe_quota import record_skip
+    status, _event_id = record_skip(
+        db, user.id, target_id, event_id=f"tg:{query.id}"
+    )
+    db.close()
+    if status == "exhausted":
         await query.answer(s(slang, "swipes_over"), show_alert=True)
         return
-    db.execute("INSERT OR IGNORE INTO skips (user_id, skipped_id) VALUES (?,?)", (user.id, target_id))
-    if not user.is_premium:
-        db.execute(
-            "UPDATE users SET daily_swipes=daily_swipes-1 WHERE id=? AND daily_swipes>0",
-            (user.id,),
-        )
-    db.commit()
-    db.close()
     await query.answer(s(slang, "skipped"))
     # Re-fetch so swipe counts are fresh
     user = _get_user(tg_id)
@@ -1462,6 +1845,7 @@ async def _do_like(
     notify: bool = True,
 ) -> bool:
     from database import get_conn, row_to_user, USER_COLS, DuplicateError
+    from swipe_quota import can_like, ensure_daily_quota
     db = get_conn()
 
     # Serialize the like→match→chat sequence so concurrent requests cannot
@@ -1471,17 +1855,21 @@ async def _do_like(
     except Exception:
         pass
 
+    local_usage_type = None
+    local_usage_day = None
     try:
         if not user.is_premium and not paid:
-            row = db.execute("SELECT daily_swipes, super_likes_left FROM users WHERE id=?", (user.id,)).fetchone()
-            swipes = row[0] if row else 0
-            super_left = row[1] if row else 0
-            if swipes <= 0:
+            if not can_like(db, user.id, is_super=is_super):
                 db.rollback()
                 return False
-            if is_super and super_left <= 0:
-                db.rollback()
-                return False
+            quota_state = ensure_daily_quota(db, user.id)
+            local_usage_day = quota_state["utc_day"]
+            quota_before = db.execute(
+                "SELECT daily_swipes,swipe_bonus_remaining FROM users WHERE id=?",
+                (user.id,),
+            ).fetchone()
+        else:
+            quota_before = None
 
         # INSERT the like; a UNIQUE violation means another request already
         # recorded this like — that's fine, treat it as already-liked.
@@ -1492,23 +1880,30 @@ async def _do_like(
         if liked_new:
             try:
                 db.execute(
-                    "INSERT INTO likes (from_user, to_user, is_super) VALUES (?,?,?)",
-                    (user.id, target_id, int(is_super)),
+                    """INSERT INTO likes
+                       (from_user, to_user, is_super, quota_exempt)
+                       VALUES (?,?,?,?)""",
+                    (user.id, target_id, int(is_super), int(paid)),
                 )
-                if not user.is_premium and not paid:
-                    # Guards prevent the counter going negative on rapid
-                    # double-taps (Turso has no real transactions).
-                    db.execute(
-                        "UPDATE users SET daily_swipes=daily_swipes-1 WHERE id=? AND daily_swipes>0",
+                if not db.execute(
+                    "SELECT id FROM likes WHERE from_user=? AND to_user=?",
+                    (user.id, target_id),
+                ).fetchone():
+                    db.rollback()
+                    return False
+                if quota_before:
+                    quota_after = db.execute(
+                        "SELECT daily_swipes,swipe_bonus_remaining FROM users WHERE id=?",
                         (user.id,),
-                    )
-                    if is_super:
-                        db.execute(
-                            "UPDATE users SET super_likes_left=super_likes_left-1 WHERE id=? AND super_likes_left>0",
-                            (user.id,),
+                    ).fetchone()
+                    if quota_after:
+                        local_usage_type = (
+                            "included"
+                            if quota_before[0] > quota_after[0]
+                            else "bonus"
                         )
             except DuplicateError:
-                pass  # concurrent duplicate — benign, continue
+                liked_new = False
         elif paid and is_super:
             db.execute(
                 "UPDATE likes SET is_super=1 WHERE from_user=? AND to_user=?",
@@ -1564,13 +1959,25 @@ async def _do_like(
             db.rollback()
         except Exception:
             pass
-        print(f"[LIKE] transaction failed: {e}")
+        print(f"[LIKE] transaction failed: {type(e).__name__}")
         db.close()
         return False
 
     cols = ", ".join(USER_COLS)
     target = row_to_user(db.execute(f"SELECT {cols} FROM users WHERE id=?", (target_id,)).fetchone())
     db.close()
+
+    if liked_new:
+        _invalidate_interaction_cache(user.id, target_id)
+        if local_usage_type:
+            from swipe_quota import mirror_local_swipe
+            mirror_local_swipe(
+                user.id,
+                target_id,
+                f"like:{user.id}:{target_id}",
+                local_usage_type,
+                utc_date=local_usage_day,
+            )
 
     if match_id and target and not new_match:
         # Re-like of an already-matched profile (old card, /likes Like-back):
@@ -1585,7 +1992,7 @@ async def _do_like(
             await _start_chat_session(chat_db, match_id, user, target)
             chat_db.close()
         except Exception as e:
-            print(f"[LIKE] chat session failed: {e}")
+            print(f"[LIKE] chat session failed: {type(e).__name__}")
         try:
             from main import bot_app
             from routers.vibe import send_vibe_question_to_match
@@ -1594,7 +2001,7 @@ async def _do_like(
             if bot_app and match_id and target:
                 await send_vibe_question_to_match(bot_app.bot, match_id, user, target)
         except Exception as e:
-            print(f"[LIKE] notify failed: {e}")
+            print(f"[LIKE] notify failed: {type(e).__name__}")
         return True
 
     # One-sided like — the notification reveals more profile details to Premium users.
@@ -1606,7 +2013,7 @@ async def _do_like(
             else:
                 await notify_like(bot_app.bot, target, user, premium=False, is_super=is_super)
         except Exception as e:
-            print(f"[LIKE] notify_like failed: {e}")
+            print(f"[LIKE] notify_like failed: {type(e).__name__}")
     return False
 
 
@@ -1647,6 +2054,17 @@ async def cmd_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
              gender=esc(gender_label), city=esc(user.city) or "-",
              looking_for=intent_label,
              premium=premium, status=status)
+    trust = _trust_breakdown(user.id)
+    if trust:
+        text += "\n\n" + s(
+            lang,
+            "trust_profile_summary",
+            score=trust["score"],
+            grateful=trust["grateful_count"],
+            awkward=trust["awkward_count"],
+        )
+    else:
+        text += "\n\n" + s(lang, "trust_unavailable")
     if user.is_premium and getattr(user, "premium_until", ""):
         text += f"\n\n📅 Premium valid till: {esc(user.premium_until[:10])}"
     await _cleanup_chat(ctx, update.effective_chat.id)
@@ -1735,9 +2153,11 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     matches = db.execute(
         "SELECT COUNT(*) FROM matches WHERE user1_id=? OR user2_id=?", (user.id, user.id)
     ).fetchone()[0]
-    db.close()
     lang = user.language or "en"
-    swipes_display = "∞" if user.is_premium else user.daily_swipes
+    from swipe_quota import ensure_daily_quota
+    quota = ensure_daily_quota(db, user.id)
+    db.close()
+    swipes_display = "∞" if quota["is_premium"] else quota["remaining"]
     await _cleanup_chat(ctx, update.effective_chat.id)
     sent = await update.message.reply_text(
         s(lang, "your_stats", given=given, received=received,
@@ -1923,7 +2343,7 @@ async def _start_star_purchase(query, ctx, product, target_id=None):
     except ValueError as e:
         await query.answer(str(e), show_alert=True)
     except Exception as e:
-        print(f"[PAYMENT] could not send {product} invoice: {e}")
+        print(f"[PAYMENT] could not send {product} invoice: {type(e).__name__}")
         await query.answer("Payment is temporarily unavailable. Please try again.", show_alert=True)
 
 
@@ -1969,7 +2389,7 @@ async def cb_icebreaker_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             (purchase_id, telegram_user_id),
         ).fetchone()
     except Exception as e:
-        print(f"[PAYMENT] could not verify refund state for {purchase_id}: {e}")
+        print(f"[PAYMENT] could not verify refund state for {purchase_id}: {type(e).__name__}")
         await query.answer(
             "Couldn't verify the refund state. Please contact Vibely support before retrying.",
             show_alert=True,
@@ -2009,7 +2429,7 @@ async def cb_icebreaker_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         db.commit()
     except Exception as e:
-        print(f"[PAYMENT] could not record refund request for {purchase_id}: {e}")
+        print(f"[PAYMENT] could not record refund request for {purchase_id}: {type(e).__name__}")
         await query.answer(
             "The refund could not be safely started. Please contact Vibely support; don't retry.",
             show_alert=True,
@@ -2025,7 +2445,7 @@ async def cb_icebreaker_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             telegram_payment_charge_id=purchase[1],
         )
     except Exception as e:
-        print(f"[PAYMENT] icebreaker refund failed for {purchase_id}: {e}")
+        print(f"[PAYMENT] icebreaker refund failed for {purchase_id}: {type(e).__name__}")
         await query.answer(
             "The refund result couldn't be confirmed. Please contact Vibely support; don't retry it.",
             show_alert=True,
@@ -2038,7 +2458,7 @@ async def cb_icebreaker_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         from routers.payment import finish_star_refund
         finish_star_refund(purchase_id, db)
     except Exception as e:
-        print(f"[PAYMENT] refunded icebreaker state could not be saved for {purchase_id}: {e}")
+        print(f"[PAYMENT] refunded icebreaker state could not be saved for {purchase_id}: {type(e).__name__}")
         await query.answer(
             "Telegram accepted the refund, but the app couldn't save its status. "
             "Don't retry; please contact Vibely support.",
@@ -2124,7 +2544,7 @@ async def _process_icebreaker_note(update: Update, ctx: ContextTypes.DEFAULT_TYP
                     )
                     db.commit()
             except Exception as e:
-                print(f"[PAYMENT] invalid icebreaker refund could not be claimed for {purchase_id}: {e}")
+                print(f"[PAYMENT] invalid icebreaker refund could not be claimed for {purchase_id}: {type(e).__name__}")
                 sent = await update.message.reply_text(
                     "That profile is no longer available. We couldn't safely start the refund. "
                     "Please contact Vibely support; don't retry it."
@@ -2147,7 +2567,7 @@ async def _process_icebreaker_note(update: Update, ctx: ContextTypes.DEFAULT_TYP
                         telegram_payment_charge_id=refund[0],
                     )
                 except Exception as e:
-                    print(f"[PAYMENT] invalid icebreaker refund result uncertain for {purchase_id}: {e}")
+                    print(f"[PAYMENT] invalid icebreaker refund result uncertain for {purchase_id}: {type(e).__name__}")
                     sent = await update.message.reply_text(
                         "The refund result couldn't be confirmed. Please contact Vibely support; don't retry it."
                     )
@@ -2158,7 +2578,7 @@ async def _process_icebreaker_note(update: Update, ctx: ContextTypes.DEFAULT_TYP
                         from routers.payment import finish_star_refund
                         finish_star_refund(purchase_id, db)
                     except Exception as e:
-                        print(f"[PAYMENT] invalid icebreaker refund state save failed for {purchase_id}: {e}")
+                        print(f"[PAYMENT] invalid icebreaker refund state save failed for {purchase_id}: {type(e).__name__}")
                         sent = await update.message.reply_text(
                             "Telegram accepted the refund, but the app couldn't save its status. "
                             "Don't retry; please contact Vibely support."
@@ -2180,7 +2600,7 @@ async def _process_icebreaker_note(update: Update, ctx: ContextTypes.DEFAULT_TYP
             ctx.bot, target.telegram_id, user, ctx=ctx, note=note
         )
     except Exception as e:
-        print(f"[ICEBREAKER] delivery failed for purchase {purchase_id}: {e}")
+        print(f"[ICEBREAKER] delivery failed for purchase {purchase_id}: {type(e).__name__}")
         sent = await update.message.reply_text(
             "Your note is saved and we couldn't deliver it yet. Please send any message here to retry."
         )
@@ -2241,6 +2661,7 @@ async def cmd_mystery(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
     db.commit()
     db.close()
+    _invalidate_profile_cache(user.id)
     await _cleanup_chat(ctx, update.effective_chat.id)
     sent = await update.message.reply_text(msg, parse_mode="HTML", reply_markup=_main_keyboard())
     ctx.user_data["last_keyboard_msg_id"] = sent.message_id
@@ -2286,10 +2707,15 @@ async def cmd_likes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     profile_rows = []
+    from profile_privacy import can_view_profile_photo
     for from_id, is_super in rows:
         profile_row = db.execute(f"SELECT {cols} FROM users WHERE id=?", (from_id,)).fetchone()
         liker = row_to_user(profile_row)
         if liker:
+            if not can_view_profile_photo(
+                user.id, liker.id, getattr(liker, "mystery_until", "")
+            ):
+                liker.photo = ""
             profile_rows.append((liker, bool(is_super)))
     unlocked = {
         row[0] for row in db.execute(
@@ -2385,7 +2811,7 @@ async def _send_liker_profile(bot, chat_id, liker, ctx=None, note=None):
         if ctx:
             await _track_bot_message(ctx, sent.message_id)
     except Exception as e:
-        print(f"[BOT] liker profile delivery failed: {e}")
+        print(f"[BOT] liker profile delivery failed: {type(e).__name__}")
         raise
 
 
@@ -2417,6 +2843,7 @@ async def cmd_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     db.execute("DELETE FROM matches WHERE (user1_id=? AND user2_id=?) OR (user1_id=? AND user2_id=?)", (user.id, target_id, target_id, user.id))
     db.commit()
     db.close()
+    _invalidate_interaction_cache(user.id, target_id)
     from database import log_audit
     log_audit(tg_id, "block_user", target_id)
     await update.message.reply_text("🚫 User blocked. They can no longer see your profile or message you.")
@@ -2478,6 +2905,7 @@ async def cmd_filters(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     db.execute("UPDATE users SET min_age=?, max_age=?, max_distance=? WHERE id=?", (min_age, max_age, max_distance, user.id))
     db.commit()
     db.close()
+    _invalidate_filter_cache(user.id)
     await update.message.reply_text(
         f"✅ Filters updated!\n\nMin age: {min_age or 'any'}\nMax age: {max_age or 'any'}\nMax distance: {max_distance or 'any'} km",
         parse_mode="HTML"
@@ -2579,6 +3007,68 @@ async def cb_chat_match(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _track_bot_message(ctx, sent.message_id)
 
 
+async def cb_chat_feedback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    _, signal, session_value = query.data.split(":", 2)
+    user = _get_user(str(update.effective_user.id))
+    if not user:
+        await query.answer("Please restart Vibely to continue.", show_alert=True)
+        return
+    lang = user.language or _lang(update)
+    await query.answer(s(lang, "chat_feedback_processing"))
+
+    from database import get_conn
+    from routers.chat import process_chat_feedback
+    db = get_conn()
+    try:
+        result = await process_chat_feedback(
+            db,
+            int(session_value),
+            str(update.effective_user.id),
+            signal,
+            f"chat-feedback:{query.id}",
+        )
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "chat feedback save unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        result = {"status": "unavailable"}
+    finally:
+        db.close()
+
+    response_key = {
+        "applied": "chat_feedback_saved",
+        "duplicate": "chat_feedback_saved",
+        "cooldown": "chat_feedback_cooldown",
+        "rate_limited": "chat_feedback_rate_limited",
+        "inactive": "chat_feedback_inactive",
+        "forbidden": "chat_feedback_inactive",
+        "invalid": "chat_feedback_inactive",
+        "unavailable": "trust_unavailable",
+    }.get(result["status"], "trust_unavailable")
+    try:
+        await ctx.bot.send_message(
+            chat_id=query.message.chat_id,
+            text=s(lang, response_key),
+        )
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "chat feedback response unavailable error_type=%s",
+            type(exc).__name__,
+        )
+    if result["status"] in {
+        "applied", "duplicate", "cooldown", "rate_limited", "inactive",
+    }:
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception as exc:
+            _ERROR_LOGGER.error(
+                "chat feedback buttons cleanup unavailable error_type=%s",
+                type(exc).__name__,
+            )
+
+
 async def cb_unmatch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer("💔 Unmatched")
@@ -2641,6 +3131,7 @@ async def cb_block_user(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
     db.commit()
     db.close()
+    _invalidate_interaction_cache(user.id, target_id)
     log_audit(tg_id, "block_user", target_id)
     try:
         await query.edit_message_reply_markup(reply_markup=None)
@@ -2675,7 +3166,7 @@ async def cb_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except ValueError as e:
         await query.answer(str(e), show_alert=True)
     except Exception as e:
-        print(f"[BOT] send_invoice failed: {e}")
+        print(f"[BOT] send_invoice failed: {type(e).__name__}")
         await query.answer("Payment is temporarily unavailable. Please try again.", show_alert=True)
 
 
@@ -2699,6 +3190,7 @@ async def cb_filter(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
     db.commit()
     db.close()
+    _invalidate_filter_cache(user.id)
     await query.edit_message_reply_markup(reply_markup=None)
     await query.message.reply_text(
         f"✅ Filters updated!\n\n"
@@ -2802,7 +3294,7 @@ async def pre_checkout(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             db,
         )
     except Exception as e:
-        print(f"[PAYMENT] pre-checkout validation failed: {e}")
+        print(f"[PAYMENT] pre-checkout validation failed: {type(e).__name__}")
         purchase = None
     finally:
         db.close()
@@ -2853,7 +3345,7 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ).fetchone()
             already_recorded = bool(row and row[0] == tg_id)
     except Exception as e:
-        print(f"[PAYMENT] could not process successful payment from {tg_id}: {e}")
+        print(f"[PAYMENT] could not process successful payment from {tg_id}: {type(e).__name__}")
         sent = await update.message.reply_text(
             "Telegram confirmed your payment, but Vibely couldn't finish verifying it. "
             "Please don't pay again; contact Vibely support if it isn't activated shortly."
@@ -2880,6 +3372,9 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if purchase["status"] == "refund_pending":
+        unavailable_item = (
+            "skipped profile" if purchase["product"] == "rewind_last" else "chat"
+        )
         if not purchase.get("refund_claimed"):
             sent = await update.message.reply_text(
                 "Your payment was received, but a refund is already being handled. "
@@ -2893,9 +3388,9 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 telegram_payment_charge_id=payment.telegram_payment_charge_id,
             )
         except Exception as e:
-            print(f"[PAYMENT] unavailable chat refund result uncertain: {e}")
+            print(f"[PAYMENT] unavailable purchase refund result uncertain: {type(e).__name__}")
             sent = await update.message.reply_text(
-                "The chat wasn't available and the refund result couldn't be confirmed. "
+                f"The {unavailable_item} wasn't available and the refund result couldn't be confirmed. "
                 "Please contact Vibely support; don't retry the payment."
             )
         else:
@@ -2905,14 +3400,14 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 from routers.payment import finish_star_refund
                 finish_star_refund(purchase["purchase_id"], db)
             except Exception as e:
-                print(f"[PAYMENT] unavailable chat refund state save failed: {e}")
+                print(f"[PAYMENT] unavailable purchase refund state save failed: {type(e).__name__}")
                 sent = await update.message.reply_text(
-                    "The chat wasn't available. Telegram accepted the refund, but the app "
+                    f"The {unavailable_item} wasn't available. Telegram accepted the refund, but the app "
                     "couldn't save it. Please contact Vibely support; don't retry."
                 )
             else:
                 sent = await update.message.reply_text(
-                    "That chat is no longer available. Your Stars have been refunded."
+                    f"That {unavailable_item} is no longer available. Your Stars have been refunded."
                 )
             finally:
                 if db:
@@ -2950,7 +3445,7 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         text="⏳ Your match extended the shared chat by 30 minutes.",
                     )
                 except Exception as e:
-                    print(f"[CHAT EXTEND] partner notification failed: {e}")
+                    print(f"[CHAT EXTEND] partner notification failed: {type(e).__name__}")
     elif product == "chat_unlimited":
         sent = await update.message.reply_text(
             "♾️ Unlimited chat is now unlocked for this match."
@@ -2965,7 +3460,7 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         text="♾️ Your match unlocked unlimited chat for this match.",
                     )
                 except Exception as e:
-                    print(f"[CHAT EXTEND] partner notification failed: {e}")
+                    print(f"[CHAT EXTEND] partner notification failed: {type(e).__name__}")
     elif product == "reveal_like":
         from database import USER_COLS, row_to_user
         db = get_conn()
@@ -3020,7 +3515,7 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         )
                         db.commit()
             except Exception as e:
-                print(f"[PAYMENT] reveal refund could not be safely started for {purchase_id}: {e}")
+                print(f"[PAYMENT] reveal refund could not be safely started for {purchase_id}: {type(e).__name__}")
                 sent = await update.message.reply_text(
                     "That profile is unavailable. We couldn't safely start its refund. "
                     "Please contact Vibely support; don't retry the purchase."
@@ -3047,7 +3542,7 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         telegram_payment_charge_id=charge[0],
                     )
                 except Exception as e:
-                    print(f"[PAYMENT] reveal refund result uncertain for {purchase_id}: {e}")
+                    print(f"[PAYMENT] reveal refund result uncertain for {purchase_id}: {type(e).__name__}")
                     sent = await update.message.reply_text(
                         "The refund result couldn't be confirmed. Please contact Vibely support; don't retry it."
                     )
@@ -3058,7 +3553,7 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                         from routers.payment import finish_star_refund
                         finish_star_refund(purchase_id, db)
                     except Exception as e:
-                        print(f"[PAYMENT] reveal refund state save failed for {purchase_id}: {e}")
+                        print(f"[PAYMENT] reveal refund state save failed for {purchase_id}: {type(e).__name__}")
                         sent = await update.message.reply_text(
                             "Telegram accepted the refund, but the app couldn't save its status. "
                             "Don't retry; please contact Vibely support."
@@ -3074,6 +3569,7 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif product == "rewind_last":
         user = _get_user(tg_id)
         if user:
+            _invalidate_interaction_cache(user.id, purchase["target_id"])
             await _send_next_profile(
                 update.message,
                 user,
@@ -3172,6 +3668,8 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         tg_id, text, db, preferred_tg=ctx.user_data.get("chat_target_tg")
     )
     db.close()
+    if forwarded == "loop_paused":
+        return
     if not forwarded:
         await _cleanup_chat(ctx, update.effective_chat.id)
         sent = await update.message.reply_text(
@@ -3230,7 +3728,7 @@ async def notify_like(bot, target, liker, premium: bool, is_super: bool = False)
             parse_mode="HTML",
         )
     except Exception as e:
-        print(f"[BOT] notify_like failed: {e}")
+        print(f"[BOT] notify_like failed: {type(e).__name__}")
 
 
 async def notify_match(bot, user, matched_with):
@@ -3245,7 +3743,7 @@ async def notify_match(bot, user, matched_with):
             parse_mode="HTML",
         )
     except Exception as e:
-        print(f"[BOT] notify_match failed: {e}")
+        print(f"[BOT] notify_match failed: {type(e).__name__}")
 
 
 # ── Referral ──────────────────────────────────────────────────────────────────
@@ -3285,7 +3783,11 @@ async def _handle_referral(new_tg_id: str, referrer_tg_id: str, bot=None):
         reward_days = 0
         until = ""
         if count % 3 == 0:
-            db.execute("UPDATE users SET daily_swipes=daily_swipes+10 WHERE id=?", (referrer.id,))
+            db.execute(
+                """UPDATE users SET swipe_bonus_remaining=
+                   COALESCE(swipe_bonus_remaining,0)+10 WHERE id=?""",
+                (referrer.id,),
+            )
             rrow = db.execute(
                 "SELECT referral_reward_days FROM users WHERE id=?", (referrer.id,)
             ).fetchone()
@@ -3326,9 +3828,9 @@ async def _handle_referral(new_tg_id: str, referrer_tg_id: str, bot=None):
                     parse_mode="HTML",
                 )
             except Exception as e:
-                print(f"[BOT] referral reward notify failed: {e}")
+                print(f"[BOT] referral reward notify failed: {type(e).__name__}")
     except Exception as e:
-        print(f"[BOT] referral failed: {e}")
+        print(f"[BOT] referral failed: {type(e).__name__}")
     finally:
         try:
             db.close()

@@ -25,6 +25,7 @@ class TestDatabase:
                 is_premium INTEGER DEFAULT 0,
                 super_likes_left INTEGER DEFAULT 0,
                 daily_swipes INTEGER DEFAULT 0,
+                swipe_bonus_remaining INTEGER DEFAULT 0,
                 premium_until TEXT DEFAULT '',
                 is_approved INTEGER DEFAULT 1,
                 is_blocked INTEGER DEFAULT 0,
@@ -37,12 +38,17 @@ class TestDatabase:
                 telegram_user_id TEXT NOT NULL,
                 product TEXT NOT NULL,
                 target_id INTEGER,
+                target_event_id TEXT DEFAULT '',
                 amount_stars INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'pending',
                 note TEXT DEFAULT '',
                 created_at TEXT DEFAULT (datetime('now')),
                 paid_at TEXT DEFAULT ''
             );
+            CREATE UNIQUE INDEX idx_test_pending_rewind_event
+                ON star_purchases(target_event_id)
+                WHERE product='rewind_last' AND status='pending'
+                  AND target_event_id<>'';
             CREATE TABLE telegram_star_payments (
                 charge_id TEXT PRIMARY KEY,
                 purchase_id TEXT NOT NULL UNIQUE,
@@ -113,6 +119,8 @@ class TestDatabase:
             CREATE TABLE skips (
                 user_id INTEGER NOT NULL,
                 skipped_id INTEGER NOT NULL,
+                skip_event_id TEXT DEFAULT '',
+                created_at TEXT DEFAULT (datetime('now')),
                 PRIMARY KEY (user_id, skipped_id)
             );
             """
@@ -157,12 +165,19 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.db.connection.close()
 
-    def add_purchase(self, product, amount, target_id=None, purchase_id="purchase-1"):
+    def add_purchase(
+        self, product, amount, target_id=None, purchase_id="purchase-1",
+        target_event_id="",
+    ):
         self.db.execute(
             """INSERT INTO star_purchases
-               (purchase_id,user_id,telegram_user_id,product,target_id,amount_stars)
-               VALUES (?,?,?,?,?,?)""",
-            (purchase_id, 1, "100", product, target_id, amount),
+               (purchase_id,user_id,telegram_user_id,product,target_id,
+                target_event_id,amount_stars)
+               VALUES (?,?,?,?,?,?,?)""",
+            (
+                purchase_id, 1, "100", product, target_id,
+                target_event_id, amount,
+            ),
         )
         self.db.commit()
         return f"{product}:{purchase_id}"
@@ -476,9 +491,19 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_rewind_deletes_only_the_skipped_profile_bought(self):
-        self.db.execute("INSERT INTO skips (user_id,skipped_id) VALUES (1,2)")
-        self.db.execute("INSERT INTO skips (user_id,skipped_id) VALUES (1,3)")
-        payload = self.add_purchase("rewind_last", 10, target_id=3)
+        self.db.execute("INSERT INTO users (id,telegram_id) VALUES (2,'200')")
+        self.db.execute("INSERT INTO users (id,telegram_id) VALUES (3,'300')")
+        self.db.execute(
+            """INSERT INTO skips (user_id,skipped_id,skip_event_id)
+               VALUES (1,2,'event-2')"""
+        )
+        self.db.execute(
+            """INSERT INTO skips (user_id,skipped_id,skip_event_id)
+               VALUES (1,3,'event-3')"""
+        )
+        payload = self.add_purchase(
+            "rewind_last", 10, target_id=3, target_event_id="event-3"
+        )
 
         purchase = payment.handle_successful_payment(
             "100", payload, "charge-rewind", "XTR", 10, self.db
@@ -490,6 +515,65 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT skipped_id FROM skips WHERE user_id=1"
             ).fetchall(),
             [(2,)],
+        )
+
+    async def test_rewind_invoice_binds_to_specific_persisted_skip_event(self):
+        self.db.execute(
+            "INSERT INTO users (id,telegram_id) VALUES (2,'200')"
+        )
+        self.db.execute(
+            """INSERT INTO skips (user_id,skipped_id,skip_event_id)
+               VALUES (1,2,'skip-event-1')"""
+        )
+        bot_client = FakeBot()
+        with patch.object(payment, "get_conn", return_value=self.db):
+            payload = await payment.send_star_invoice(
+                "100", "Rewind", "rewind_last", 10, bot=bot_client
+            )
+
+        purchase = self.db.execute(
+            "SELECT target_id,target_event_id FROM star_purchases"
+        ).fetchone()
+        self.assertEqual(purchase, (2, "skip-event-1"))
+        self.assertIsNotNone(
+            payment.validate_star_checkout(payload, "100", "XTR", 10, self.db)
+        )
+        self.db.execute(
+            "UPDATE skips SET skip_event_id='replacement-event' WHERE user_id=1 AND skipped_id=2"
+        )
+        self.db.commit()
+        self.assertIsNone(
+            payment.validate_star_checkout(payload, "100", "XTR", 10, self.db)
+        )
+
+    async def test_rewind_for_replaced_skip_claims_the_existing_safe_refund_path(self):
+        self.db.execute(
+            "INSERT INTO users (id,telegram_id) VALUES (2,'200')"
+        )
+        self.db.execute(
+            """INSERT INTO skips (user_id,skipped_id,skip_event_id)
+               VALUES (1,2,'skip-event-1')"""
+        )
+        bot_client = FakeBot()
+        with patch.object(payment, "get_conn", return_value=self.db):
+            payload = await payment.send_star_invoice(
+                "100", "Rewind", "rewind_last", 10, bot=bot_client
+            )
+        self.db.execute(
+            "UPDATE skips SET skip_event_id='replacement-event' WHERE user_id=1 AND skipped_id=2"
+        )
+
+        purchase = payment.handle_successful_payment(
+            "100", payload, "rewind-stale-charge", "XTR", 10, self.db
+        )
+
+        self.assertEqual(purchase["status"], "refund_pending")
+        self.assertTrue(purchase["refund_claimed"])
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM telegram_star_refunds"
+            ).fetchone(),
+            ("pending",),
         )
 
     def test_icebreaker_payment_waits_for_note_without_second_charge(self):

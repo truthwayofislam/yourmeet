@@ -1,11 +1,12 @@
 import json
 import math
 import os
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 import httpx
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
 from database import get_db, row_to_user, USER_COLS, log_audit
+from profile_privacy import can_access_profile, can_view_profile_photo
 from matching import (
     GENDER_CODES,
     PREFERENCE_CODES,
@@ -62,7 +63,7 @@ async def _geocode_city(city: str) -> tuple[float, float] | None:
             return None
         return float(results[0]["lat"]), float(results[0]["lon"])
     except Exception as exc:
-        print(f"[WEB PROFILE] Location lookup failed: {exc}")
+        print(f"[WEB PROFILE] Location lookup failed: {type(exc).__name__}")
         return None
 
 
@@ -79,25 +80,21 @@ def _haversine(lat1, lng1, lat2, lng2):
 
 
 def _reset_swipes_if_needed(db, user):
-    today = str(date.today())
-    if getattr(user, "swipes_reset_date", "") != today:
-        limit = 999999 if user.is_premium else 30
-        try:
-            db.execute(
-                "UPDATE users SET daily_swipes=?, super_likes_left=1, swipes_reset_date=? WHERE id=?",
-                (limit, today, user.id),
-            )
-            db.commit()
-        except Exception as e:
-            print(f"[PROFILES] reset swipes failed: {e}")
-        user._data["daily_swipes"] = limit
-        user._data["super_likes_left"] = 1
-        user.__dict__["daily_swipes"] = limit
-        user.__dict__["super_likes_left"] = 1
+    from swipe_quota import ensure_daily_quota
+    quota = ensure_daily_quota(db, user.id)
+    user._data["daily_swipes"] = quota["included_remaining"]
+    user._data["swipe_bonus_remaining"] = quota["bonus_remaining"]
+    user._data["swipes_reset_date"] = quota["utc_day"]
+    user.__dict__["daily_swipes"] = quota["included_remaining"]
+    user.__dict__["swipe_bonus_remaining"] = quota["bonus_remaining"]
+    user.__dict__["swipes_reset_date"] = quota["utc_day"]
 
 
 def _get_feed(db, user, limit=10):
     try:
+        from feature_store import get_feature_store
+        from vibe_matching import cached_compatibility
+        feature_store = get_feature_store()
         db.execute(
             """UPDATE users SET last_active=datetime('now')
                WHERE id=? AND COALESCE(last_active,'') < datetime('now','-5 minutes')""",
@@ -149,6 +146,18 @@ def _get_feed(db, user, limit=10):
                 """,
             (user.id, *excluded, *age_params),
         ).fetchall()
+        trust_scores = {}
+        if feature_store.initialized:
+            try:
+                trust_scores = feature_store.get_trust_scores(
+                    [int(row[0]) for row in rows]
+                )
+            except Exception as exc:
+                import logging
+                logging.getLogger("vibely.errors").error(
+                    "feed trust ranking unavailable error_type=%s",
+                    type(exc).__name__,
+                )
         ranked_profiles = []
         for r in rows:
             u = row_to_user(r[:len(USER_COLS)])
@@ -169,6 +178,11 @@ def _get_feed(db, user, limit=10):
                 d = _haversine(user.lat, user.lng, u.lat, u.lng)
                 if d > max_distance:
                     continue
+            if not can_view_profile_photo(
+                user.id, u.id, getattr(u, "mystery_until", "")
+            ):
+                u.photo = ""
+                u.photos = "[]"
             rank = discovery_rank(
                 r[-2],
                 r[-1],
@@ -177,12 +191,19 @@ def _get_feed(db, user, limit=10):
                     getattr(user, "interests", "[]"),
                     getattr(u, "interests", "[]"),
                 ),
+                compatibility_score=(
+                    cached_compatibility(feature_store, user.id, u.id)[0]
+                    if feature_store.initialized else 0
+                ),
+                reachability_adjustment=trust_scores.get(
+                    u.id, {}
+                ).get("reachability_adjustment", 0),
             )
             ranked_profiles.append((rank, u))
         ranked_profiles.sort(key=lambda item: item[0])
         return [profile for _, profile in ranked_profiles[:limit]]
     except Exception as e:
-        print(f"[FEED] error: {e}")
+        print(f"[FEED] error: {type(e).__name__}")
         return []
 
 
@@ -192,9 +213,23 @@ async def skip_user(target_id: int, db=Depends(get_db), current_user=Depends(get
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if not ratelimit.allow(f"skip:{current_user.id}", 60, 60):
         return JSONResponse({"error": "rate_limited"}, status_code=429)
-    db.execute("INSERT OR IGNORE INTO skips (user_id, skipped_id) VALUES (?,?)", (current_user.id, target_id))
-    db.commit()
-    return JSONResponse({"ok": True})
+    if target_id == current_user.id or not can_access_profile(
+        db, current_user.id, target_id
+    ):
+        return JSONResponse({"error": "profile_unavailable"}, status_code=404)
+    from swipe_quota import ensure_daily_quota, record_skip
+    status, event_id = record_skip(db, current_user.id, target_id)
+    quota = ensure_daily_quota(db, current_user.id)
+    if status == "exhausted":
+        return JSONResponse(
+            {"error": "daily_swipes_exhausted", "remaining": 0}, status_code=429
+        )
+    return JSONResponse({
+        "ok": True,
+        "duplicate": status == "duplicate",
+        "skip_event_id": event_id,
+        "remaining": quota["remaining"],
+    })
 
 
 @router.post("/unmatch/{match_id}")
@@ -243,6 +278,7 @@ async def block_user(target_id: int, db=Depends(get_db), current_user=Depends(ge
         (current_user.id, target_id, target_id, current_user.id),
     )
     db.commit()
+    _invalidate_local_interaction_cache(current_user.id, target_id)
     log_audit(str(getattr(current_user, "telegram_id", "")), "block_user", target_id)
     return JSONResponse({"ok": True})
 
@@ -253,7 +289,22 @@ async def unblock_user(target_id: int, db=Depends(get_db), current_user=Depends(
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     db.execute("DELETE FROM user_blocks WHERE blocker_id=? AND blocked_id=?", (current_user.id, target_id))
     db.commit()
+    _invalidate_local_interaction_cache(current_user.id, target_id)
     return JSONResponse({"ok": True})
+
+
+def _invalidate_local_interaction_cache(actor_id, target_id):
+    try:
+        from feature_store import get_feature_store
+        store = get_feature_store()
+        if store.initialized:
+            store.invalidate_interaction(actor_id, target_id)
+    except Exception as exc:
+        import logging
+        logging.getLogger("vibely.errors").error(
+            "profile interaction cache invalidation unavailable error_type=%s",
+            type(exc).__name__,
+        )
 
 
 @router.get("/who-liked-you")
@@ -280,9 +331,17 @@ async def who_liked_you(db=Depends(get_db), current_user=Depends(get_current_use
         u = row_to_user(db.execute(f"SELECT {_COLS} FROM users WHERE id=?", (uid,)).fetchone())
         if u:
             is_super_row = db.execute("SELECT is_super FROM likes WHERE from_user=? AND to_user=?", (uid, current_user.id)).fetchone()
+            visible = can_access_profile(db, current_user.id, u.id)
+            if not visible:
+                continue
             out.append({
                 "id": u.id, "name": u.name, "age": u.age, "gender": u.gender,
-                "city": getattr(u, "city", ""), "photo": getattr(u, "photo", ""),
+                "city": getattr(u, "city", ""),
+                "photo": getattr(u, "photo", "") if (
+                    can_view_profile_photo(
+                        current_user.id, u.id, getattr(u, "mystery_until", "")
+                    )
+                ) else "",
                 "is_super": bool(is_super_row[0]) if is_super_row else False,
             })
     return JSONResponse({"users": out})
@@ -294,32 +353,51 @@ async def view_profile(user_id: int, request: Request, db=Depends(get_db), curre
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if not ratelimit.allow(f"profile_view:{current_user.id}", 60, 60):
         return JSONResponse({"error": "rate_limited"}, status_code=429)
-    blocked = db.execute("SELECT 1 FROM user_blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)", (current_user.id, user_id, user_id, current_user.id)).fetchone()
+    blocked = db.execute(
+        """SELECT 1 FROM user_blocks
+           WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)""",
+        (current_user.id, user_id, user_id, current_user.id),
+    ).fetchone()
     if blocked:
         return JSONResponse({"error": "user_blocked"}, status_code=403)
     row = db.execute(f"SELECT {_COLS} FROM users WHERE id=?", (user_id,)).fetchone()
     if not row:
         return JSONResponse({"error": "not_found"}, status_code=404)
     u = row_to_user(row)
-    # Only approved (visible) profiles may be fetched — banned/rejected/pending
-    # profiles must not be enumerable by ID. Own profile stays viewable.
-    if user_id != current_user.id and (
-        not u.is_approved or u.is_blocked or u.is_rejected or not u.age or u.age < 18
-    ):
+    if not can_access_profile(db, current_user.id, user_id):
         return JSONResponse({"error": "not_found"}, status_code=404)
     # Track profile views
     db.execute("INSERT INTO user_views (viewer_id, viewed_id) VALUES (?,?)", (current_user.id, user_id))
     db.execute("UPDATE users SET profile_views=profile_views+1 WHERE id=?", (user_id,))
     db.commit()
+    trust_score = None
+    try:
+        from feature_store import get_feature_store
+        store = get_feature_store()
+        if store.initialized:
+            trust_score = store.get_trust_breakdown(u.id)["score"]
+    except Exception as exc:
+        import logging
+        logging.getLogger("vibely.errors").error(
+            "profile trust badge unavailable error_type=%s",
+            type(exc).__name__,
+        )
     return JSONResponse({
         "id": u.id, "name": u.name, "age": u.age, "gender": u.gender,
         "gender_self_description": getattr(u, "gender_self_description", "") or "",
         "bio": getattr(u, "bio", ""), "city": getattr(u, "city", ""),
-        "photos": json.loads(getattr(u, "photos", "[]") or "[]"),
+        "photos": (
+            json.loads(getattr(u, "photos", "[]") or "[]")
+            if can_view_profile_photo(
+                current_user.id, user_id, getattr(u, "mystery_until", "")
+            )
+            else []
+        ),
         "interests": json.loads(getattr(u, "interests", "[]") or "[]"),
         "dating_intent": getattr(u, "dating_intent", "long_term") or "long_term",
         "profile_views": getattr(u, "profile_views", 0),
         "is_verified": u.is_verified, "is_premium": u.is_premium,
+        "trust_score": trust_score,
     })
 
 
@@ -402,10 +480,10 @@ async def submit_web_profile(
         try:
             photo_id, photo_admin_id = await _upload_profile_photo(image, content_type)
         except ValueError as exc:
-            print(f"[WEB PROFILE] {exc}")
+            print(f"[WEB PROFILE] {type(exc).__name__}")
             return JSONResponse({"error": "photo_storage_unavailable"}, status_code=503)
         except Exception as exc:
-            print(f"[WEB PROFILE] Telegram photo upload failed: {exc}")
+            print(f"[WEB PROFILE] Telegram photo upload failed: {type(exc).__name__}")
             return JSONResponse({"error": "photo_upload_failed"}, status_code=503)
         finally:
             await photo.close()
@@ -448,6 +526,17 @@ async def submit_web_profile(
         ),
     )
     db.commit()
+    try:
+        from feature_store import get_feature_store
+        store = get_feature_store()
+        if store.initialized:
+            store.invalidate_user_profile(current_user.id)
+    except Exception as exc:
+        import logging
+        logging.getLogger("vibely.errors").error(
+            "web profile cache invalidation unavailable error_type=%s",
+            type(exc).__name__,
+        )
 
     review_notified = False
     if not approved:
@@ -457,7 +546,7 @@ async def submit_web_profile(
                 current_user.id, name, age, gender, city, saved_photo_admin_id
             )
         except Exception as exc:
-            print(f"[WEB PROFILE] Admin review notification failed: {exc}")
+            print(f"[WEB PROFILE] Admin review notification failed: {type(exc).__name__}")
 
     return JSONResponse({
         "ok": True,
@@ -496,6 +585,17 @@ async def set_filters(request: Request, db=Depends(get_db), current_user=Depends
     max_distance = _clamp_int(body.get("max_distance", 0), 0, 500)
     db.execute("UPDATE users SET min_age=?, max_age=?, max_distance=? WHERE id=?", (min_age, max_age, max_distance, current_user.id))
     db.commit()
+    try:
+        from feature_store import get_feature_store
+        store = get_feature_store()
+        if store.initialized:
+            store.invalidate_candidate_cache(user_id=current_user.id)
+    except Exception as exc:
+        import logging
+        logging.getLogger("vibely.errors").error(
+            "web filter cache invalidation unavailable error_type=%s",
+            type(exc).__name__,
+        )
     return JSONResponse({"ok": True, "min_age": min_age, "max_age": max_age, "max_distance": max_distance})
 
 
@@ -543,5 +643,5 @@ async def report_user(target_id: int, request: Request, db=Depends(get_db), curr
                 db.rollback()
             except Exception:
                 pass
-            print(f"[REPORT] failed: {e}")
+            print(f"[REPORT] failed: {type(e).__name__}")
     return JSONResponse({"ok": True})

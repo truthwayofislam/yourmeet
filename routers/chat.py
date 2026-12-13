@@ -1,5 +1,9 @@
 import os
+import json
+import logging
+import ipaddress
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from database import get_db, USER_COLS
@@ -10,6 +14,11 @@ router = APIRouter()
 
 _COLS = ", ".join(USER_COLS)
 BOT_TOKEN = os.getenv("TELEGRAM_BOTS_KEY", "")
+_ERROR_LOGGER = logging.getLogger("vibely.errors")
+FEEDBACK_CONTEXT_MESSAGES = 4
+FEEDBACK_CONTEXT_CHARS = 240
+CHAT_EVALUATOR_URL = os.getenv("LOCAL_CHAT_EVALUATOR_URL", "").strip()
+CHAT_EVALUATOR_MODEL = os.getenv("LOCAL_CHAT_EVALUATOR_MODEL", "local")
 
 
 def _chat_offer_markup(session_id: int) -> dict:
@@ -25,6 +34,89 @@ def _chat_offer_markup(session_id: int) -> dict:
             }],
         ]
     }
+
+
+def _chat_feedback_markup(session_id: int, lang: str) -> dict:
+    from strings import get as s
+
+    return {
+        "inline_keyboard": [[
+            {
+                "text": s(lang, "chat_feedback_awkward"),
+                "callback_data": f"chatfeedback:awkward:{session_id}",
+            },
+            {
+                "text": s(lang, "chat_feedback_grateful"),
+                "callback_data": f"chatfeedback:grateful:{session_id}",
+            },
+        ]],
+    }
+
+
+def _detect_session_loop(db, session_id, sender_tg_id, text):
+    recent = db.execute(
+        """SELECT sender_tg_id,message FROM chat_messages
+           WHERE session_id=? AND created_at>=datetime('now','-60 seconds')
+           ORDER BY created_at DESC,id DESC LIMIT 50""",
+        (session_id,),
+    ).fetchall()
+    if len(recent) >= 49:
+        return "burst"
+
+    def normalize(message):
+        return " ".join((message or "").casefold().split())
+
+    sequence = [
+        (str(sender), normalize(message))
+        for sender, message in reversed(recent[:7])
+    ]
+    sequence.append((str(sender_tg_id), normalize(text)))
+    if len(sequence) != 8 or not sequence[-1][1]:
+        return None
+    participants = {sender for sender, _ in sequence}
+    if len(participants) != 2:
+        return None
+    if any(sequence[index][0] == sequence[index - 1][0] for index in range(1, 8)):
+        return None
+    messages_by_sender = {
+        sender: {message for message_sender, message in sequence if message_sender == sender}
+        for sender in participants
+    }
+    if all(len(messages) == 1 and "" not in messages for messages in messages_by_sender.values()):
+        return "reciprocal_loop"
+    return None
+
+
+async def _notify_loop_pause(tg1, tg2):
+    token = os.getenv("TELEGRAM_BOTS_KEY", "")
+    if not token:
+        print("[CHAT LOOP] bot token missing; pause notice could not be sent")
+        return
+    import httpx
+
+    for tg_id in dict.fromkeys((tg1, tg2)):
+        if not tg_id:
+            continue
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await client.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    json={
+                        "chat_id": tg_id,
+                        "text": (
+                            "⏸️ This chat was paused because it detected an unusual "
+                            "repetitive message loop. Please contact Vibely support if "
+                            "you think this is a mistake."
+                        ),
+                    },
+                )
+                if not response.is_success:
+                    print(
+                        f"[CHAT LOOP] pause notice rejected for {tg_id}: "
+                        f"HTTP {response.status_code}"
+                    )
+        except Exception as exc:
+            print(f"[CHAT LOOP] pause notice failed for {tg_id}: {type(exc).__name__}")
 
 
 @router.post("/chat/start/{match_id}")
@@ -73,12 +165,18 @@ async def start_chat(match_id: int, db=Depends(get_db), current_user=Depends(get
         db.commit()
         session_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
     except Exception as e:
-        print(f"[CHAT START] error: {e}")
+        print(f"[CHAT START] error: {type(e).__name__}")
         return JSONResponse({"error": "Something went wrong."}, status_code=500)
 
     duration = "unlimited" if is_premium_chat else "5 minutes"
-    await _notify_chat_start(current_user.telegram_id, other_user.name, duration, other_user.language or "en")
-    await _notify_chat_start(other_user.telegram_id, current_user.name, duration, current_user.language or "en")
+    await _notify_chat_start(
+        current_user.telegram_id, other_user.name, duration,
+        other_user.language or "en", session_id,
+    )
+    await _notify_chat_start(
+        other_user.telegram_id, current_user.name, duration,
+        current_user.language or "en", session_id,
+    )
     return JSONResponse({"ok": True, "session_id": session_id, "expires_at": expires_at})
 
 
@@ -136,7 +234,7 @@ async def chat_history(match_id: int, db=Depends(get_db), current_user=Depends(g
 
         return JSONResponse({"messages": result, "other_name": other_name})
     except Exception as e:
-        print(f"[CHAT HISTORY] error: {e}")
+        print(f"[CHAT HISTORY] error: {type(e).__name__}")
         return JSONResponse({"messages": [], "other_name": ""})
 
 
@@ -158,7 +256,7 @@ async def end_chat(session_id: int, db=Depends(get_db), current_user=Depends(get
         db.execute("UPDATE chat_sessions SET is_active=0 WHERE id=?", (session_id,))
         db.commit()
     except Exception as e:
-        print(f"[CHAT END] error: {e}")
+        print(f"[CHAT END] error: {type(e).__name__}")
         return JSONResponse({"error": "end_failed"}, status_code=500)
     await _notify_chat_end(session[0])
     await _notify_chat_end(session[1])
@@ -195,11 +293,13 @@ async def delete_message(message_id: int, db=Depends(get_db), current_user=Depen
         other_msg_id = getattr(db, "_last_forward_msg_id", None)
         return JSONResponse({"ok": True})
     except Exception as e:
-        print(f"[CHAT DELETE] error: {e}")
+        print(f"[CHAT DELETE] error: {type(e).__name__}")
         return JSONResponse({"error": "delete_failed"}, status_code=500)
 
 
-async def forward_message(tg_id_from: str, text: str, db, preferred_tg: str = None) -> bool:
+async def forward_message(
+    tg_id_from: str, text: str, db, preferred_tg: str = None
+) -> bool | str:
     """Called by bot when user sends message — forward to other user in active session.
 
     preferred_tg: telegram_id of the partner picked via "Chat with X". Falls
@@ -212,7 +312,8 @@ async def forward_message(tg_id_from: str, text: str, db, preferred_tg: str = No
     session = None
     if preferred_tg:
         session = db.execute(
-            """SELECT id, user1_tg_id, user2_tg_id, expires_at, is_premium_chat
+            """SELECT id, user1_tg_id, user2_tg_id, expires_at,
+                      is_premium_chat, loop_paused
                FROM chat_sessions
                WHERE ((user1_tg_id=? AND user2_tg_id=?) OR (user1_tg_id=? AND user2_tg_id=?))
                AND is_active=1 LIMIT 1""",
@@ -220,7 +321,8 @@ async def forward_message(tg_id_from: str, text: str, db, preferred_tg: str = No
         ).fetchone()
     if not session:
         session = db.execute(
-            """SELECT id, user1_tg_id, user2_tg_id, expires_at, is_premium_chat
+            """SELECT id, user1_tg_id, user2_tg_id, expires_at,
+                      is_premium_chat, loop_paused
                FROM chat_sessions
                WHERE (user1_tg_id=? OR user2_tg_id=?) AND is_active=1
                ORDER BY created_at DESC LIMIT 1""",
@@ -230,7 +332,9 @@ async def forward_message(tg_id_from: str, text: str, db, preferred_tg: str = No
     if not session:
         return False
 
-    session_id, tg1, tg2, expires_at, is_premium = session
+    session_id, tg1, tg2, expires_at, is_premium, loop_paused = session
+    if loop_paused:
+        return "loop_paused"
 
     # Check expiry
     if not is_premium and expires_at:
@@ -245,6 +349,19 @@ async def forward_message(tg_id_from: str, text: str, db, preferred_tg: str = No
             await _notify_chat_end(tg1, session_id)
             await _notify_chat_end(tg2, session_id)
             return False
+
+    loop_reason = _detect_session_loop(db, session_id, tg_id_from, text)
+    if loop_reason:
+        db.execute(
+            """UPDATE chat_sessions
+               SET loop_paused=1, loop_pause_notified=1
+               WHERE id=? AND loop_paused=0""",
+            (session_id,),
+        )
+        db.commit()
+        await _notify_loop_pause(tg1, tg2)
+        print(f"[CHAT LOOP] session {session_id} paused ({loop_reason})")
+        return "loop_paused"
 
     target_tg_id = tg2 if tg1 == tg_id_from else tg1
 
@@ -264,7 +381,7 @@ async def forward_message(tg_id_from: str, text: str, db, preferred_tg: str = No
                 },
             )
             if not resp.is_success:
-                print(f"[CHAT] forward failed: HTTP {resp.status_code} — {resp.text[:200]}")
+                print(f"[CHAT] forward failed: HTTP {resp.status_code}")
                 return False
         # Save message for premium history
         try:
@@ -274,11 +391,144 @@ async def forward_message(tg_id_from: str, text: str, db, preferred_tg: str = No
             )
             db.commit()
         except Exception as e:
-            print(f"[CHAT] save message failed: {e}")
+            print(f"[CHAT] save message failed: {type(e).__name__}")
         return True
     except Exception as e:
-        print(f"[CHAT] forward failed: {e}")
+        print(f"[CHAT] forward failed: {type(e).__name__}")
         return False
+
+
+def _bounded_feedback_context(db, session_id, tg1, tg2):
+    rows = db.execute(
+        """SELECT sender_tg_id,message FROM chat_messages
+           WHERE session_id=? AND sender_tg_id IN (?,?)
+             AND message<>'[message deleted]'
+           ORDER BY id DESC LIMIT ?""",
+        (session_id, tg1, tg2, FEEDBACK_CONTEXT_MESSAGES),
+    ).fetchall()
+    context = []
+    for sender_tg_id, message in reversed(rows):
+        context.append({
+            "speaker": "A" if str(sender_tg_id) == str(tg1) else "B",
+            "text": str(message or "").strip()[:FEEDBACK_CONTEXT_CHARS],
+        })
+    return context
+
+
+async def _evaluate_chat_feedback(signal, recent_messages):
+    parsed = urlparse(CHAT_EVALUATOR_URL)
+    hostname = (parsed.hostname or "").lower()
+    try:
+        is_loopback = hostname == "localhost" or ipaddress.ip_address(
+            hostname
+        ).is_loopback
+    except ValueError:
+        is_loopback = False
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not is_loopback
+        or parsed.username
+        or parsed.password
+    ):
+        if CHAT_EVALUATOR_URL:
+            _ERROR_LOGGER.error(
+                "chat evaluator endpoint rejected because it is not loopback"
+            )
+        return "neutral"
+    payload = json.dumps(
+        {"feedback_signal": signal, "recent_messages": recent_messages},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    try:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
+            response = await client.post(
+                CHAT_EVALUATOR_URL,
+                headers={"Content-Type": "application/json"},
+                json={
+                    "model": CHAT_EVALUATOR_MODEL,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Classify only the recent conversation tone as "
+                                "supportive, neutral, or concerning. Do not infer "
+                                "identity, intent, or danger. Return only JSON: "
+                                '{"assessment":"supportive|neutral|concerning"}.'
+                            ),
+                        },
+                        {"role": "user", "content": payload},
+                    ],
+                    "temperature": 0,
+                    "max_tokens": 40,
+                },
+            )
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+        start, end = content.find("{"), content.rfind("}") + 1
+        if start < 0 or end <= start:
+            return "neutral"
+        assessment = json.loads(content[start:end]).get("assessment")
+        return (
+            assessment
+            if assessment in {"supportive", "neutral", "concerning"}
+            else "neutral"
+        )
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "chat feedback evaluation unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        return "neutral"
+
+
+async def process_chat_feedback(db, session_id, actor_tg_id, signal, event_id):
+    if signal not in {"awkward", "grateful"}:
+        return {"status": "invalid"}
+    session = db.execute(
+        """SELECT user1_id,user2_id,user1_tg_id,user2_tg_id,loop_paused
+           FROM chat_sessions
+           WHERE id=? AND is_active=1
+             AND (expires_at IS NULL OR expires_at>datetime('now'))""",
+        (int(session_id),),
+    ).fetchone()
+    if not session:
+        return {"status": "inactive"}
+    user1_id, user2_id, tg1, tg2, loop_paused = session
+    actor_tg_id = str(actor_tg_id)
+    if actor_tg_id == str(tg1):
+        actor_id, target_id = user1_id, user2_id
+    elif actor_tg_id == str(tg2):
+        actor_id, target_id = user2_id, user1_id
+    else:
+        return {"status": "forbidden"}
+    if loop_paused or db.execute(
+        """SELECT 1 FROM user_blocks
+           WHERE (blocker_id=? AND blocked_id=?)
+              OR (blocker_id=? AND blocked_id=?) LIMIT 1""",
+        (actor_id, target_id, target_id, actor_id),
+    ).fetchone():
+        return {"status": "inactive"}
+
+    from feature_store import get_feature_store
+    store = get_feature_store()
+    eligibility = store.check_chat_feedback_eligibility(
+        actor_id, session_id, event_id
+    )
+    if eligibility != "ready":
+        return {"status": eligibility}
+    context = _bounded_feedback_context(db, session_id, tg1, tg2)
+    evaluation = await _evaluate_chat_feedback(signal, context)
+    return store.apply_chat_feedback(
+        target_id,
+        actor_id,
+        session_id,
+        signal,
+        evaluation,
+        event_id,
+    )
 
 
 async def _start_chat_session(db, match_id: int, user1, user2):
@@ -304,9 +554,14 @@ async def _start_chat_session(db, match_id: int, user1, user2):
          int(is_premium_chat), expires_at),
     )
     db.commit()
+    session_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
     duration = "unlimited" if is_premium_chat else "5 minutes"
-    await _notify_chat_start(user1.telegram_id, user2.name, duration, user1.language or "en")
-    await _notify_chat_start(user2.telegram_id, user1.name, duration, user2.language or "en")
+    await _notify_chat_start(
+        user1.telegram_id, user2.name, duration, user1.language or "en", session_id
+    )
+    await _notify_chat_start(
+        user2.telegram_id, user1.name, duration, user2.language or "en", session_id
+    )
 
 
 async def cleanup_expired_sessions(db):
@@ -322,9 +577,9 @@ async def cleanup_expired_sessions(db):
                 await _notify_chat_end(tg1, session_id)
                 await _notify_chat_end(tg2, session_id)
             except Exception as e:
-                print(f"[CHAT CLEANUP] session {session_id} failed: {e}")
+                print(f"[CHAT CLEANUP] session {session_id} failed: {type(e).__name__}")
     except Exception as e:
-        print(f"[CHAT CLEANUP] error: {e}")
+        print(f"[CHAT CLEANUP] error: {type(e).__name__}")
 
 
 async def notify_expiring_sessions(db):
@@ -346,12 +601,12 @@ async def notify_expiring_sessions(db):
                 )
                 db.commit()
             except Exception as e:
-                print(f"[CHAT EXTEND] reminder state save failed for {session_id}: {e}")
+                print(f"[CHAT EXTEND] reminder state save failed for {session_id}: {type(e).__name__}")
                 continue
             await _notify_chat_expiring(tg1, session_id)
             await _notify_chat_expiring(tg2, session_id)
     except Exception as e:
-        print(f"[CHAT EXTEND] reminder scan failed: {e}")
+        print(f"[CHAT EXTEND] reminder scan failed: {type(e).__name__}")
 
 
 async def notify_missed_chats(db):
@@ -391,7 +646,7 @@ async def notify_missed_chats(db):
                             },
                         )
                 except Exception as e:
-                    print(f"[CHAT MISSED] notify failed for {tg_id}: {e}")
+                    print(f"[CHAT MISSED] notify failed for {tg_id}: {type(e).__name__}")
             # Mark as notified using a dedicated column, not a fake chat message
             try:
                 db.execute(
@@ -402,7 +657,7 @@ async def notify_missed_chats(db):
             except Exception:
                 pass
     except Exception as e:
-        print(f"[CHAT MISSED] error: {e}")
+        print(f"[CHAT MISSED] error: {type(e).__name__}")
 
 
 def _user_lang(tg_id: str) -> str:
@@ -417,7 +672,9 @@ def _user_lang(tg_id: str) -> str:
         return "en"
 
 
-async def _notify_chat_start(tg_id: str, other_name: str, duration: str, lang: str):
+async def _notify_chat_start(
+    tg_id: str, other_name: str, duration: str, lang: str, session_id: int
+):
     token = os.getenv("TELEGRAM_BOTS_KEY", "")
     if not tg_id or not token:
         return
@@ -430,7 +687,12 @@ async def _notify_chat_start(tg_id: str, other_name: str, duration: str, lang: s
         async with httpx.AsyncClient(timeout=10) as client:
             await client.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": tg_id, "text": text, "parse_mode": "HTML"},
+                json={
+                    "chat_id": tg_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": _chat_feedback_markup(session_id, lang),
+                },
             )
     except Exception:
         pass
@@ -456,7 +718,7 @@ async def _notify_chat_expiring(tg_id: str, session_id: int):
         if not response.is_success:
             print(f"[CHAT EXTEND] reminder failed for {tg_id}: HTTP {response.status_code}")
     except Exception as e:
-        print(f"[CHAT EXTEND] reminder failed for {tg_id}: {e}")
+        print(f"[CHAT EXTEND] reminder failed for {tg_id}: {type(e).__name__}")
 
 
 async def _notify_chat_end(tg_id: str, session_id: int | None = None):
@@ -485,4 +747,4 @@ async def _notify_chat_end(tg_id: str, session_id: int | None = None):
         if not response.is_success:
             print(f"[CHAT END] notify failed for {tg_id}: HTTP {response.status_code}")
     except Exception as e:
-        print(f"[CHAT END] notify failed for {tg_id}: {e}")
+        print(f"[CHAT END] notify failed for {tg_id}: {type(e).__name__}")

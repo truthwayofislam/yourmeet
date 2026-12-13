@@ -3,11 +3,15 @@ import time
 import asyncio
 import concurrent.futures as _cf
 import httpx
+from logging_config import get_error_logger, get_operations_logger
 
 _FUTURE_TIMEOUT = _cf.TimeoutError
+_ERROR_LOGGER = get_error_logger()
+_OPERATIONS_LOGGER = get_operations_logger()
 
 TURSO_URL = os.getenv("TURSO_DATABASE_URL", "")
 TURSO_TOKEN = os.getenv("TURSO_DATABASE_KEY", "")
+LOCAL_DB_PATH = os.getenv("LOCAL_DB_PATH", "yourmeet.db")
 
 # ── DNS last-known-good cache (Botkeep's shared containers sometimes lose
 # DNS entirely — "[Errno -3] Temporary failure in name resolution"). The
@@ -37,7 +41,7 @@ def _turso_dns_getaddrinfo(host, *args, **kwargs):
     except _socket.gaierror:
         last = _dns_lastgood.get(host)
         if last is not None:
-            print(f"[DB] DNS resolve failed for {host} — using last-known-good IP")
+            _ERROR_LOGGER.error("Turso DNS lookup failed; using cached address")
             return last
         raise
 
@@ -122,24 +126,41 @@ class _ConnWrapper:
         self._last_insert_rowid = 0
         if not self._use_turso:
             import libsql_experimental as libsql
-            self._local = libsql.connect("yourmeet.db")
+            self._local = libsql.connect(LOCAL_DB_PATH)
         else:
             self._local = None
 
+    @staticmethod
+    def _operation_name(sql):
+        parts = sql.lstrip().split(None, 1)
+        return parts[0].upper()[:20] if parts else "UNKNOWN"
+
     def execute(self, sql, params=()):
+        operation = self._operation_name(sql)
         if not self._use_turso:
             try:
                 result = _LocalResult(self._local.execute(sql, params))
+                _OPERATIONS_LOGGER.info(
+                    "database operation=%s backend=local", operation
+                )
                 return result
             except Exception as e:
                 # libsql wraps sqlite3.IntegrityError; detect UNIQUE violations
                 msg = str(e).lower()
                 if "unique" in msg or "constraint" in msg:
                     raise DuplicateError(str(e)) from e
+                _ERROR_LOGGER.error(
+                    "database operation failed backend=local operation=%s error_type=%s",
+                    operation,
+                    type(e).__name__,
+                )
                 raise
 
         # Handle last_insert_rowid() without HTTP call
         if sql.strip().upper() == "SELECT LAST_INSERT_ROWID()":
+            _OPERATIONS_LOGGER.info(
+                "database operation=SELECT backend=turso"
+            )
             return _TursoResult([[self._last_insert_rowid]], self._last_insert_rowid)
 
         args = [_to_turso_arg(p) for p in params]
@@ -188,12 +209,19 @@ class _ConnWrapper:
                 result = data["results"][0]
                 if result.get("type") == "error":
                     err_detail = result.get('error', {})
-                    err_msg = err_detail.get('message', '') if isinstance(err_detail, dict) else str(err_detail)
+                    err_msg = (
+                        err_detail.get('message', '')
+                        if isinstance(err_detail, dict)
+                        else str(err_detail)
+                    )
                     if 'duplicate column' in err_msg:
                         raise DuplicateError(err_msg)
                     if 'unique' in err_msg.lower() or 'constraint' in err_msg.lower():
                         raise DuplicateError(err_msg)
-                    print(f"[DB] Turso query error: {err_detail}")
+                    _ERROR_LOGGER.error(
+                        "database operation failed backend=turso operation=%s",
+                        operation,
+                    )
                     raise ValueError("Database error. Please try again.")
                 res = result.get("response", {}).get("result", {})
                 cols = [c["name"] for c in res.get("cols", [])]
@@ -202,11 +230,17 @@ class _ConnWrapper:
                 rowid = res.get("last_insert_rowid")
                 if rowid:
                     self._last_insert_rowid = int(rowid)
+                _OPERATIONS_LOGGER.info(
+                    "database operation=%s backend=turso", operation
+                )
                 return _TursoResult(rows, self._last_insert_rowid)
             except httpx.ConnectError as e:
                 # DNS/resolution blips ("Temporary failure in name resolution").
                 if attempt >= 3:
-                    print(f"[DB] Turso connection failed after {attempt} attempts: {e}")
+                    _ERROR_LOGGER.error(
+                        "Turso connection failed after retries (%s)",
+                        type(e).__name__,
+                    )
                     raise ValueError("Database error. Please try again.")
                 time.sleep(1.5 * attempt)
             except httpx.ConnectTimeout as e:
@@ -214,27 +248,36 @@ class _ConnWrapper:
                 # delivered, so retrying is safe even for writes (unlike
                 # ReadTimeout where Turso may already have applied it).
                 if attempt >= 3:
-                    print(f"[DB] Turso TLS/connect timeout after {attempt} attempts: {e}")
+                    _ERROR_LOGGER.error(
+                        "Turso connection timed out after retries (%s)",
+                        type(e).__name__,
+                    )
                     raise ValueError("Database error. Please try again.")
                 time.sleep(1.5 * attempt)
             except httpx.TimeoutException as e:
                 if not is_read or attempt >= 3:
-                    print(f"[DB] Turso timeout after {attempt} attempt(s) (read={is_read}): {e}")
+                    _ERROR_LOGGER.error(
+                        "Turso request timed out operation=%s error_type=%s",
+                        operation,
+                        type(e).__name__,
+                    )
                     raise ValueError("Database error. Please try again.")
                 time.sleep(1.5 * attempt)
             except _FUTURE_TIMEOUT as e:
                 # The worker thread hung past its guard — treat as transient,
                 # but never spin forever: single retry only.
                 if attempt >= 2:
-                    print(f"[DB] Turso worker exceeded guard timeout twice: {e}")
+                    _ERROR_LOGGER.error(
+                        "Turso request worker timed out operation=%s", operation
+                    )
                     raise ValueError("Database error. Please try again.")
                 time.sleep(1.5)
             except httpx.HTTPError as e:
-                try:
-                    err_body = resp.text[:500]
-                except Exception:
-                    err_body = 'unknown'
-                print(f"[DB] Turso error: {e} | body: {err_body}")
+                _ERROR_LOGGER.error(
+                    "Turso HTTP request failed operation=%s error_type=%s",
+                    operation,
+                    type(e).__name__,
+                )
                 raise ValueError("Database error. Please try again.")
 
     def commit(self):
@@ -306,7 +349,8 @@ def init_db():
             is_rejected INTEGER DEFAULT 0,
             is_blocked INTEGER DEFAULT 0,
             is_admin INTEGER DEFAULT 0,
-            daily_swipes INTEGER DEFAULT 30,
+            daily_swipes INTEGER DEFAULT 10,
+            swipe_bonus_remaining INTEGER DEFAULT 0,
             swipes_reset_date TEXT DEFAULT '',
             super_likes_left INTEGER DEFAULT 1,
             boosted_until TEXT DEFAULT '',
@@ -329,6 +373,7 @@ def init_db():
             from_user INTEGER NOT NULL,
             to_user INTEGER NOT NULL,
             is_super INTEGER DEFAULT 0,
+            quota_exempt INTEGER DEFAULT 0,
             created_at TEXT DEFAULT (datetime('now'))
         )""",
         """CREATE TABLE IF NOT EXISTS matches (
@@ -340,7 +385,15 @@ def init_db():
         """CREATE TABLE IF NOT EXISTS skips (
             user_id INTEGER NOT NULL,
             skipped_id INTEGER NOT NULL,
+            skip_event_id TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now')),
             PRIMARY KEY (user_id, skipped_id)
+        )""",
+        """CREATE TABLE IF NOT EXISTS skip_events (
+            event_id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            target_id INTEGER NOT NULL,
+            created_at TEXT DEFAULT (datetime('now'))
         )""",
         """CREATE TABLE IF NOT EXISTS star_purchases (
             purchase_id TEXT PRIMARY KEY,
@@ -348,6 +401,7 @@ def init_db():
             telegram_user_id TEXT NOT NULL,
             product TEXT NOT NULL,
             target_id INTEGER,
+            target_event_id TEXT DEFAULT '',
             amount_stars INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
             note TEXT DEFAULT '',
@@ -368,6 +422,13 @@ def init_db():
             charge_id TEXT NOT NULL UNIQUE,
             status TEXT NOT NULL DEFAULT 'pending',
             created_at TEXT DEFAULT (datetime('now'))
+        )""",
+        """CREATE TABLE IF NOT EXISTS feature_events (
+            event_id TEXT PRIMARY KEY,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
         )""",
         """CREATE TABLE IF NOT EXISTS premium_grants (
             purchase_id TEXT PRIMARY KEY,
@@ -410,6 +471,8 @@ def init_db():
             is_active INTEGER DEFAULT 1,
             missed_notified INTEGER DEFAULT 0,
             extension_notified INTEGER DEFAULT 0,
+            loop_paused INTEGER DEFAULT 0,
+            loop_pause_notified INTEGER DEFAULT 0,
             created_at TEXT DEFAULT (datetime('now'))
         )""",
         """CREATE TABLE IF NOT EXISTS chat_purchase_grants (
@@ -503,6 +566,9 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_star_purchases_user_status ON star_purchases(user_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_boost_grants_active ON boost_grants(user_id, expires_at)",
         "CREATE INDEX IF NOT EXISTS idx_unlocked_likes_user ON unlocked_likes(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_feature_events_entity "
+        "ON feature_events(entity_type, entity_id, created_at)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_skips_event_id ON skips(skip_event_id)",
         # Enforce uniqueness on existing tables. These use IF NOT EXISTS so they
         # are idempotent on every startup, and they actually create the constraint
         # even when the table already exists (inline UNIQUE in the DDL above is
@@ -515,7 +581,7 @@ def init_db():
         try:
             conn.execute(stmt)
         except Exception as e:
-            print(f"[DB] init statement skipped: {e}")
+            print(f"[DB] init statement skipped: {type(e).__name__}")
 
     # Ensure UNIQUE constraints exist on tables that predate this code.
     # Inline UNIQUE in the DDL above is ignored by CREATE TABLE IF NOT EXISTS
@@ -539,12 +605,12 @@ def init_db():
             conn.execute(dedup_sql)
             conn.commit()
         except Exception as e:
-            print(f"[DB] dedup skipped: {e}")
+            print(f"[DB] dedup skipped: {type(e).__name__}")
         try:
             conn.execute(index_stmt)
             conn.commit()
         except Exception as e:
-            print(f"[DB] index skipped: {e}")
+            print(f"[DB] index skipped: {type(e).__name__}")
 
     for alter in [
         "ALTER TABLE users ADD COLUMN mystery_until TEXT DEFAULT ''",
@@ -566,6 +632,8 @@ def init_db():
         "ALTER TABLE users ADD COLUMN terms_version INTEGER DEFAULT 0",
         "ALTER TABLE chat_sessions ADD COLUMN missed_notified INTEGER DEFAULT 0",
         "ALTER TABLE chat_sessions ADD COLUMN extension_notified INTEGER DEFAULT 0",
+        "ALTER TABLE chat_sessions ADD COLUMN loop_paused INTEGER DEFAULT 0",
+        "ALTER TABLE chat_sessions ADD COLUMN loop_pause_notified INTEGER DEFAULT 0",
         "ALTER TABLE vibe_answers ADD COLUMN date TEXT DEFAULT ''",
         # Premium-offer memory: how many days the admin gifted this user —
         # their referral reward equals this when their link brings 3 users.
@@ -574,6 +642,11 @@ def init_db():
         # (users.photo), admin review needs the ADMIN bot's re-uploaded id.
         "ALTER TABLE users ADD COLUMN photo_admin TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN last_active TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN swipe_bonus_remaining INTEGER DEFAULT 0",
+        "ALTER TABLE likes ADD COLUMN quota_exempt INTEGER DEFAULT 0",
+        "ALTER TABLE skips ADD COLUMN skip_event_id TEXT DEFAULT ''",
+        "ALTER TABLE skips ADD COLUMN created_at TEXT DEFAULT ''",
+        "ALTER TABLE star_purchases ADD COLUMN target_event_id TEXT DEFAULT ''",
     ]:
         try:
             conn.execute(alter)
@@ -583,7 +656,7 @@ def init_db():
     try:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_last_active ON users(last_active)")
     except Exception as e:
-        print(f"[DB] last_active index creation failed: {e}")
+        print(f"[DB] last_active index creation failed: {type(e).__name__}")
 
     try:
         conn.execute(
@@ -604,7 +677,45 @@ def init_db():
         )
         conn.commit()
     except Exception as e:
-        print(f"[DB] dating-profile migration failed: {e}")
+        print(f"[DB] dating-profile migration failed: {type(e).__name__}")
+
+    try:
+        conn.execute(
+            """UPDATE users
+               SET swipe_bonus_remaining=MAX(
+                       COALESCE(swipe_bonus_remaining,0),
+                       MAX(COALESCE(daily_swipes,0)-30,0)
+                   ),
+                   daily_swipes=MIN(MAX(COALESCE(daily_swipes,0),0),10)
+               WHERE COALESCE(is_premium,0)=0"""
+        )
+        conn.execute(
+            """UPDATE skips
+               SET skip_event_id='legacy:' || user_id || ':' || skipped_id
+               WHERE COALESCE(skip_event_id,'')=''"""
+        )
+        conn.execute(
+            "UPDATE skips SET created_at=datetime('now') WHERE COALESCE(created_at,'')=''"
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO skip_events
+               (event_id,user_id,target_id,created_at)
+               SELECT skip_event_id,user_id,skipped_id,created_at FROM skips
+               WHERE COALESCE(skip_event_id,'')<>''"""
+        )
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_skips_event_id ON skips(skip_event_id)")
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_rewind_event
+               ON star_purchases(target_event_id)
+               WHERE product='rewind_last' AND status='pending'
+                 AND target_event_id<>''"""
+        )
+        conn.commit()
+    except Exception as e:
+        print(f"[DB] swipe quota migration failed: {type(e).__name__}")
+
+    from swipe_quota import install_quota_triggers
+    install_quota_triggers(conn)
 
     # Backfill: old vibe answer rows had no date — stamp them from created_at
     # so same-day comparisons work after the date column is introduced.
@@ -612,7 +723,7 @@ def init_db():
         conn.execute("UPDATE vibe_answers SET date=substr(created_at,1,10) WHERE date='' OR date IS NULL")
         conn.commit()
     except Exception as e:
-        print(f"[DB] vibe_answers date backfill skipped: {e}")
+        print(f"[DB] vibe_answers date backfill skipped: {type(e).__name__}")
 
     conn.commit()
 
@@ -624,7 +735,8 @@ USER_COLS = [
     "bio", "city", "lat", "lng", "photo", "photos", "interests",
     "social_handle", "telegram_id", "language", "is_premium",
     "premium_until", "is_approved", "is_verified", "is_rejected",
-    "is_blocked", "is_admin", "daily_swipes", "swipes_reset_date",
+    "is_blocked", "is_admin", "daily_swipes", "swipe_bonus_remaining",
+    "swipes_reset_date",
     "super_likes_left", "boosted_until", "referral_count", "created_at",
     "mystery_until", "terms_accepted", "setup_msg_id", "setup_data",
     "min_age", "max_age", "max_distance", "profile_views", "looking_for",
@@ -647,7 +759,7 @@ def log_audit(tg_id: str, action: str, target_id: int = None, detail: str = ""):
         db.commit()
         db.close()
     except Exception as e:
-        print(f"[AUDIT] log failed: {e}")
+        print(f"[AUDIT] log failed: {type(e).__name__}")
 
 
 def row_to_user(row):

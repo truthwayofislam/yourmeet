@@ -118,7 +118,7 @@ def normalize_legacy_premium_payment(
     return f"{product}:{purchase_id}"
 
 
-def _target_is_available(db, user_id, product, target_id):
+def _target_is_available(db, user_id, product, target_id, target_event_id=""):
     if product in ("chat_extend_30m", "chat_unlimited"):
         if not target_id:
             return False
@@ -172,14 +172,18 @@ def _target_is_available(db, user_id, product, target_id):
         return bool(liked_user and not already_unlocked)
     if product == "rewind_last":
         latest = db.execute(
-            "SELECT skipped_id FROM skips WHERE user_id=? ORDER BY rowid DESC LIMIT 1",
-            (user_id,),
+            """SELECT skip_event_id FROM skips
+               WHERE user_id=? AND skipped_id=?""",
+            (user_id, target_id),
         ).fetchone()
-        return bool(latest and latest[0] == target_id)
+        return bool(
+            latest
+            and (not target_event_id or latest[0] == target_event_id)
+        )
     return True
 
 
-def _purchase_is_available(db, user, product, target_id):
+def _purchase_is_available(db, user, product, target_id, target_event_id=""):
     user_id, is_premium, super_likes_left = user[:3]
     if len(user) >= 7:
         is_approved, is_blocked, is_rejected, age = user[3:7]
@@ -197,7 +201,9 @@ def _purchase_is_available(db, user, product, target_id):
         (user_id,),
     ).fetchone():
         return False
-    return _target_is_available(db, user_id, product, target_id)
+    return _target_is_available(
+        db, user_id, product, target_id, target_event_id
+    )
 
 
 def _load_purchase(db, payload, telegram_user_id, require_pending=False):
@@ -206,7 +212,7 @@ def _load_purchase(db, payload, telegram_user_id, require_pending=False):
         return None
     row = db.execute(
         """SELECT purchase_id, user_id, telegram_user_id, product, target_id,
-                  amount_stars, status, note, paid_at
+                  target_event_id, amount_stars, status, note, paid_at
            FROM star_purchases WHERE purchase_id=?""",
         (purchase_id,),
     ).fetchone()
@@ -214,7 +220,7 @@ def _load_purchase(db, payload, telegram_user_id, require_pending=False):
         return None
     keys = (
         "purchase_id", "user_id", "telegram_user_id", "product", "target_id",
-        "amount_stars", "status", "note", "paid_at",
+        "target_event_id", "amount_stars", "status", "note", "paid_at",
     )
     purchase = dict(zip(keys, row))
     if (
@@ -246,13 +252,27 @@ async def send_star_invoice(user_id, title, payload, amount_stars, target_id=Non
         if not user:
             raise ValueError("A Vibely profile is required for this purchase.")
 
+        target_event_id = ""
         if product == "rewind_last":
             latest = db.execute(
-                "SELECT skipped_id FROM skips WHERE user_id=? ORDER BY rowid DESC LIMIT 1",
+                """SELECT skipped_id, skip_event_id FROM skips
+                   WHERE user_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1""",
                 (user[0],),
             ).fetchone()
             target_id = latest[0] if latest else None
-        if not _purchase_is_available(db, user, product, target_id):
+            target_event_id = latest[1] if latest else ""
+            if target_event_id:
+                pending = db.execute(
+                    """SELECT 1 FROM star_purchases
+                       WHERE product='rewind_last' AND target_event_id=?
+                         AND status='pending' LIMIT 1""",
+                    (target_event_id,),
+                ).fetchone()
+                if pending:
+                    raise ValueError("A Rewind invoice is already pending for this skip.")
+        if not _purchase_is_available(
+            db, user, product, target_id, target_event_id
+        ):
             raise ValueError("This purchase is no longer available.")
 
         purchase_id = uuid4().hex
@@ -260,11 +280,11 @@ async def send_star_invoice(user_id, title, payload, amount_stars, target_id=Non
         db.execute(
             """INSERT INTO star_purchases
                (purchase_id, user_id, telegram_user_id, product, target_id,
-                amount_stars, status)
-               VALUES (?,?,?,?,?,?, 'pending')""",
+                target_event_id, amount_stars, status)
+               VALUES (?,?,?,?,?,?,?, 'pending')""",
             (
                 purchase_id, user[0], telegram_user_id, product, target_id,
-                amount_stars,
+                target_event_id, amount_stars,
             ),
         )
         db.commit()
@@ -300,7 +320,8 @@ def validate_star_checkout(payload, telegram_user_id, currency, total_amount, db
         (purchase["user_id"], str(telegram_user_id)),
     ).fetchone()
     if not user or not _purchase_is_available(
-        db, user, purchase["product"], purchase["target_id"]
+        db, user, purchase["product"], purchase["target_id"],
+        purchase["target_event_id"],
     ):
         return None
     return purchase
@@ -571,7 +592,23 @@ def handle_successful_payment(
 
     if purchase["status"] == "pending":
         refund_pending = False
-        if purchase["product"].startswith("premium_"):
+        if purchase["product"] == "rewind_last" and not _target_is_available(
+            db,
+            purchase["user_id"],
+            "rewind_last",
+            purchase["target_id"],
+            purchase["target_event_id"],
+        ):
+            db.execute(
+                """UPDATE star_purchases SET status='refund_pending',
+                   paid_at=datetime('now') WHERE purchase_id=? AND status='pending'""",
+                (purchase["purchase_id"],),
+            )
+            purchase["refund_claimed"] = claim_star_refund(
+                purchase["purchase_id"], charge_id, db
+            )
+            refund_pending = True
+        elif purchase["product"].startswith("premium_"):
             premium_until = _grant_premium(purchase, db)
             purchase["premium_until"] = premium_until
         elif purchase["product"] == "boost_30m":
@@ -585,10 +622,21 @@ def handle_successful_payment(
                 (purchase["user_id"], purchase["target_id"], purchase["purchase_id"]),
             )
         elif purchase["product"] == "rewind_last":
-            db.execute(
-                "DELETE FROM skips WHERE user_id=? AND skipped_id=?",
-                (purchase["user_id"], purchase["target_id"]),
-            )
+            if purchase["target_event_id"]:
+                db.execute(
+                    """DELETE FROM skips
+                       WHERE user_id=? AND skipped_id=? AND skip_event_id=?""",
+                    (
+                        purchase["user_id"],
+                        purchase["target_id"],
+                        purchase["target_event_id"],
+                    ),
+                )
+            else:
+                db.execute(
+                    "DELETE FROM skips WHERE user_id=? AND skipped_id=?",
+                    (purchase["user_id"], purchase["target_id"]),
+                )
         elif purchase["product"] in ("chat_extend_30m", "chat_unlimited"):
             activated, purchase["chat_expires_at"] = activate_chat_purchase(purchase, db)
             if not activated:
@@ -650,5 +698,5 @@ async def create_invoice(plan: str, request: Request, current_user=Depends(get_c
         )
         return JSONResponse({"ok": True})
     except Exception as e:
-        print(f"[PAYMENT] invoice error: {e}")
+        print(f"[PAYMENT] invoice error: {type(e).__name__}")
         return JSONResponse({"error": "Payment unavailable. Please try again."}, status_code=500)

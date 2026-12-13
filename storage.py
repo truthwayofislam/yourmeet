@@ -48,7 +48,7 @@ async def store_photo_from_file_id(bot, file_id: str) -> str:
         print("[STORAGE] TELEGRAM_BOTS_KEY not set, skipping")
         return file_id
 
-    print(f"[STORAGE] uploading file_id={file_id[:20]}... to storage channel")
+    print("[STORAGE] uploading photo to storage channel")
     try:
         # Step 1: Get file path using main bot (it owns the file_id)
         async with httpx.AsyncClient(timeout=20) as client:
@@ -57,7 +57,7 @@ async def store_photo_from_file_id(bot, file_id: str) -> str:
             )
             data = r.json()
             if not data.get("ok"):
-                print(f"[STORAGE] getFile failed: {data.get('description')}")
+                print(f"[STORAGE] getFile failed: HTTP {r.status_code}")
                 return file_id
             file_path = data["result"]["file_path"]
 
@@ -82,12 +82,12 @@ async def store_photo_from_file_id(bot, file_id: str) -> str:
             data = resp.json()
             if data.get("ok"):
                 stored_id = data["result"]["photo"][-1]["file_id"]
-                print(f"[STORAGE] success! admin bot file_id: {stored_id[:20]}...")
+                print("[STORAGE] photo stored successfully")
                 return stored_id
             else:
-                print(f"[STORAGE] admin bot upload failed: {data.get('description')}")
+                print(f"[STORAGE] admin bot upload failed: HTTP {resp.status_code}")
 
     except Exception as e:
-        print(f"[STORAGE] store_photo_from_file_id failed: {e}")
+        print(f"[STORAGE] store_photo_from_file_id failed: {type(e).__name__}")
 
     return file_id

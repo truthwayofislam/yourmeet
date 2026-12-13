@@ -35,6 +35,44 @@ class LocalizationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("{terms_url}", message)
                 self.assertNotIn("{privacy_url}", message)
 
+    def test_onboarding_vibe_prompts_are_available_in_every_language(self):
+        for language in STRINGS:
+            for key in (
+                "vibe_connect_prompt",
+                "vibe_weekend_prompt",
+                "vibe_conversation_prompt",
+                "vibe_energy_prompt",
+                "vibe_all_done",
+                "vibe_unavailable",
+            ):
+                with self.subTest(language=language, key=key):
+                    self.assertTrue(get(language, key).strip())
+
+    def test_chat_feedback_and_trust_strings_are_localized(self):
+        for language in STRINGS:
+            with self.subTest(language=language):
+                for key in (
+                    "chat_feedback_awkward",
+                    "chat_feedback_grateful",
+                    "chat_feedback_saved",
+                    "chat_feedback_cooldown",
+                    "chat_feedback_rate_limited",
+                    "chat_feedback_inactive",
+                    "trust_unavailable",
+                ):
+                    self.assertTrue(get(language, key).strip())
+                summary = get(
+                    language,
+                    "trust_profile_summary",
+                    score=50,
+                    grateful=1,
+                    awkward=0,
+                )
+                self.assertIn("50", summary)
+                self.assertNotIn("{score}", summary)
+                self.assertNotIn("{grateful}", summary)
+                self.assertNotIn("{awkward}", summary)
+
     async def test_onboarding_language_is_saved_before_terms_are_accepted(self):
         connection = sqlite3.connect(":memory:")
         connection.execute(

@@ -101,8 +101,13 @@ def interest_overlap_count(first: object, second: object) -> int:
 
 
 def discovery_rank(
-    priority: int, activity_bucket: int, last_active: object, shared_interests: int
-) -> tuple[int, int, int, float]:
+    priority: int,
+    activity_bucket: int,
+    last_active: object,
+    shared_interests: int,
+    compatibility_score: int = 0,
+    reachability_adjustment: int = 0,
+) -> tuple[int, int, int, int, int, float]:
     try:
         active_at = datetime.fromisoformat(str(last_active))
         if active_at.tzinfo is None:
@@ -114,5 +119,7 @@ def discovery_rank(
         int(priority),
         int(activity_bucket),
         -max(0, int(shared_interests)),
+        -max(0, min(100, int(compatibility_score))),
+        -max(-2, min(2, int(reachability_adjustment))),
         -active_timestamp,
     )

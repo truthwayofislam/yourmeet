@@ -53,6 +53,7 @@ class DiscoveryFeedTests(unittest.TestCase):
             '["man"]',
             boosted_until="2099-01-01 00:00:00",
             last_active=now - timedelta(days=60),
+            mystery_until=(now + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
         )
         self.add_user(
             3,
@@ -107,6 +108,7 @@ class DiscoveryFeedTests(unittest.TestCase):
         max_age=0,
         boosted_until="",
         last_active=None,
+        mystery_until="",
     ):
         values = {column: "" for column in USER_COLS}
         values.update(
@@ -125,6 +127,9 @@ class DiscoveryFeedTests(unittest.TestCase):
                 "min_age": min_age,
                 "max_age": max_age,
                 "boosted_until": boosted_until,
+                "mystery_until": mystery_until,
+                "photo": f"photo-{user_id}",
+                "photos": json.dumps([f"photo-{user_id}"]),
                 "last_active": (
                     last_active.strftime("%Y-%m-%d %H:%M:%S") if last_active else ""
                 ),
@@ -147,6 +152,9 @@ class DiscoveryFeedTests(unittest.TestCase):
         profiles = _get_feed(self.db, current, limit=10)
 
         self.assertEqual([profile.id for profile in profiles], [2, 3, 5, 4])
+        self.assertEqual(profiles[0].photo, "")
+        self.assertEqual(profiles[0].photos, "[]")
+        self.assertEqual(profiles[1].photo, "photo-3")
         last_active = self.db.execute(
             "SELECT last_active FROM users WHERE id=1"
         ).fetchone()[0]

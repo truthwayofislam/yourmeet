@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import asyncio
 import hmac
 import base64
 import hashlib
@@ -18,6 +19,13 @@ from matching import parse_preferences
 from product import APP_NAME
 
 load_dotenv()
+
+from logging_config import configure_logging, get_error_logger
+
+try:
+    configure_logging()
+except Exception as exc:
+    print(f"[LOGGING] managed file logging unavailable ({type(exc).__name__})")
 
 # Telegram file_ids are opaque tokens with no fixed length, but they always
 # consist of a single segment of base64url characters. This rejects anything
@@ -46,13 +54,23 @@ APP_URL = os.getenv("APP_URL", "")
 
 bot_app = None
 admin_bot_app = None
+_FEATURE_STORE_READY = False
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global bot_app, admin_bot_app
+    global bot_app, admin_bot_app, _FEATURE_STORE_READY
 
     init_db()
+    try:
+        from feature_store import get_feature_store
+        get_feature_store().initialize()
+        _FEATURE_STORE_READY = True
+        await _sync_feature_outbox()
+    except Exception as exc:
+        get_error_logger().error(
+            "feature store initialization failed (%s)", type(exc).__name__
+        )
 
     if BOT_TOKEN and APP_URL:
         from bot import build_bot
@@ -88,7 +106,7 @@ async def lifespan(app: FastAPI):
                 BotCommand("help", "Show all commands"),
             ])
         except Exception as e:
-            print(f"[BOT] set_my_commands failed: {e}")
+            print(f"[BOT] set_my_commands failed: {type(e).__name__}")
         await bot_app.start()
         print("[BOT] Webhook set")
     else:
@@ -128,7 +146,7 @@ async def lifespan(app: FastAPI):
                 BotCommand("auditlog", "Show recent admin actions"),
             ])
         except Exception as e:
-            print(f"[ADMIN BOT] set_my_commands failed: {e}")
+            print(f"[ADMIN BOT] set_my_commands failed: {type(e).__name__}")
         await admin_bot_app.start()
         print("[ADMIN BOT] Webhook set")
     else:
@@ -139,6 +157,14 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(_notify_chat_extensions, "interval", minutes=1, misfire_grace_time=120, max_instances=1)
     scheduler.add_job(_notify_missed_chats, "interval", minutes=1, misfire_grace_time=120, max_instances=1)
     scheduler.add_job(_expire_premium, "interval", hours=1, misfire_grace_time=600, max_instances=1)
+    if _FEATURE_STORE_READY:
+        scheduler.add_job(
+            _sync_feature_outbox,
+            "interval",
+            seconds=30,
+            misfire_grace_time=30,
+            max_instances=1,
+        )
     scheduler.start()
     print("[SCHEDULER] Started")
 
@@ -153,6 +179,18 @@ async def lifespan(app: FastAPI):
     scheduler.shutdown()
 
 
+async def _sync_feature_outbox():
+    try:
+        from feature_store import get_feature_store
+        store = get_feature_store()
+        if store.pending_outbox_count():
+            await asyncio.to_thread(store.sync_outbox_once)
+    except Exception as exc:
+        get_error_logger().error(
+            "feature outbox sync deferred (%s)", type(exc).__name__
+        )
+
+
 async def _cleanup_chats():
     try:
         from routers.chat import cleanup_expired_sessions
@@ -160,7 +198,7 @@ async def _cleanup_chats():
         await cleanup_expired_sessions(db)
         db.close()
     except Exception as e:
-        print(f"[SCHEDULER] cleanup_chats error: {e}")
+        print(f"[SCHEDULER] cleanup_chats error: {type(e).__name__}")
 
 
 async def _notify_missed_chats():
@@ -170,7 +208,7 @@ async def _notify_missed_chats():
         await notify_missed_chats(db)
         db.close()
     except Exception as e:
-        print(f"[SCHEDULER] notify_missed_chats error: {e}")
+        print(f"[SCHEDULER] notify_missed_chats error: {type(e).__name__}")
 
 
 async def _notify_chat_extensions():
@@ -180,7 +218,7 @@ async def _notify_chat_extensions():
         db = get_conn()
         await notify_expiring_sessions(db)
     except Exception as e:
-        print(f"[SCHEDULER] notify_chat_extensions error: {e}")
+        print(f"[SCHEDULER] notify_chat_extensions error: {type(e).__name__}")
     finally:
         if db:
             db.close()
@@ -194,7 +232,7 @@ async def _expire_premium():
             "WHERE is_premium=1 AND premium_until != '' AND premium_until < datetime('now')"
         ).fetchall()
         db.execute(
-            "UPDATE users SET is_premium=0, super_likes_left=1, daily_swipes=30 "
+            "UPDATE users SET is_premium=0, super_likes_left=1, daily_swipes=10 "
             "WHERE is_premium=1 AND premium_until != '' AND premium_until < datetime('now')"
         )
         db.commit()
@@ -216,7 +254,7 @@ async def _expire_premium():
                         json={
                             "chat_id": tg_id,
                             "text": "⏰ <b>Your Premium has expired.</b>\n\n"
-                                    "You're back on the free plan (30 swipes/day).\n"
+                                    "You're back on the free plan (10 swipes/day).\n"
                                     "Renew anytime with /premium — unlimited swipes & chat are waiting!",
                             "parse_mode": "HTML",
                         },
@@ -224,7 +262,7 @@ async def _expire_premium():
             except Exception:
                 pass
     except Exception as e:
-        print(f"[SCHEDULER] expire_premium error: {e}")
+        print(f"[SCHEDULER] expire_premium error: {type(e).__name__}")
 
 
 # docs/redoc/openapi disabled: FastAPI exposes them publicly by default, which
@@ -314,6 +352,9 @@ async def proxy_photo(file_id: str, request: Request, db=Depends(get_db)):
     user = await auth.get_current_user(request, db=db)
     if not user:
         raise HTTPException(status_code=401, detail="unauthorized")
+    from profile_privacy import can_view_photo_file
+    if not can_view_photo_file(db, user.id, file_id):
+        return Response(status_code=404)
 
     token = os.getenv("TELEGRAM_BOTS_KEY", "").strip().strip("'\"")
     if not token:
@@ -326,7 +367,7 @@ async def proxy_photo(file_id: str, request: Request, db=Depends(get_db)):
                 img = await client.get(f"https://api.telegram.org/file/bot{token}/{file_path}")
                 return Response(content=img.content, media_type="image/jpeg")
     except Exception as e:
-        print(f"[PHOTO] proxy error: {e}")
+        print(f"[PHOTO] proxy error: {type(e).__name__}")
     return Response(status_code=404)
 
 
@@ -565,6 +606,43 @@ h1 {
     font-size:.82rem;
     font-weight:600;
 }
+.trust-card {
+    display:flex;
+    align-items:center;
+    gap:14px;
+    margin-top:28px;
+    padding:16px 18px;
+    border:1px solid rgba(126,235,194,.22);
+    border-radius:18px;
+    background:linear-gradient(120deg,rgba(52,170,130,.12),rgba(145,105,255,.1));
+}
+.trust-score {
+    display:grid;
+    width:58px;
+    height:58px;
+    flex:0 0 58px;
+    place-items:center;
+    border:1px solid rgba(126,235,194,.35);
+    border-radius:50%;
+    color:#b9ffdf;
+    background:rgba(52,170,130,.12);
+    font-weight:800;
+}
+.trust-copy strong {display:block;color:#e8fff4;font-size:.95rem}
+.trust-copy span {display:block;margin-top:4px;color:#b8acc8;font-size:.8rem}
+.trust-breakdown {
+    margin-top:12px;
+    padding:15px 18px;
+    border:1px solid rgba(229,139,255,.18);
+    border-radius:16px;
+    color:#ded3ec;
+    background:rgba(255,255,255,.025);
+    font-size:.86rem;
+    line-height:1.7;
+}
+.trust-breakdown summary {color:#f2dfff;font-weight:700;cursor:pointer}
+.trust-breakdown ul {margin:12px 0 0;padding-left:20px}
+.trust-tip {margin:10px 0 0;color:#b8acc8}
 .actions {margin-top:32px}
 .actions:empty {display:none}
 .button {
@@ -628,6 +706,8 @@ h1 {
             <div class="meta">__META__</div>
             __BIO__
             __TAGS__
+            __TRUST__
+            __TRUST_BREAKDOWN__
             <div class="actions">__BUTTON__</div>
         </section>
     </main>
@@ -646,25 +726,31 @@ async def profile_page(target_id: int, v: int = 0, e: int = 0, t: str = ""):
         raise HTTPException(status_code=404)
 
     from database import row_to_user, USER_COLS
+    from profile_privacy import can_access_profile, can_view_profile_photo
     from textsafe import esc
     db = get_conn()
     cols = ", ".join(USER_COLS)
     row = db.execute(f"SELECT {cols} FROM users WHERE id=?", (target_id,)).fetchone()
+    allowed = can_access_profile(db, v, target_id)
     db.close()
     u = row_to_user(row)
-    if not u or u.is_blocked:
-        raise HTTPException(status_code=404)
-    # Others' profiles are visible only while approved; your own always works.
-    if v != target_id and not u.is_approved:
+    if not u or not allowed:
         raise HTTPException(status_code=404)
 
-    from datetime import datetime as _dt
-    mystery = False
+    trust = None
     try:
-        mu = getattr(u, "mystery_until", "") or ""
-        mystery = bool(mu) and _dt.strptime(mu, "%Y-%m-%d %H:%M:%S") > _dt.utcnow()
-    except ValueError:
-        pass
+        from feature_store import get_feature_store
+        store = get_feature_store()
+        if store.initialized:
+            trust = store.get_trust_breakdown(u.id)
+    except Exception as exc:
+        get_error_logger().error(
+            "signed profile trust data unavailable error_type=%s",
+            type(exc).__name__,
+        )
+
+    from datetime import datetime as _dt
+    mystery = not can_view_profile_photo(v, target_id, getattr(u, "mystery_until", ""))
 
     photo_html = '<div class="nophoto">Photo unavailable</div>'
     if mystery:
@@ -722,6 +808,32 @@ async def profile_page(target_id: int, v: int = 0, e: int = 0, t: str = ""):
         f'<section class="bio-block"><h2>About</h2><div class="bio">{esc(bio)}</div></section>'
         if bio else ""
     )
+    if trust:
+        trust_html = (
+            '<section class="trust-card" aria-label="Trust score">'
+            f'<span class="trust-score">{trust["score"]}</span>'
+            '<div class="trust-copy"><strong>Trust score</strong>'
+            '<span>A community signal, not a safety guarantee</span></div></section>'
+        )
+        trust_breakdown_html = ""
+        if v == target_id:
+            trust_breakdown_html = (
+                '<details class="trust-breakdown"><summary>Trust Breakdown</summary>'
+                '<ul>'
+                f'<li>Positive · Grateful feedback: {trust["grateful_count"]}</li>'
+                f'<li>Needs attention · Awkward feedback: {trust["awkward_count"]}</li>'
+                '</ul>'
+                '<p class="trust-tip">Keep conversations respectful, listen to boundaries, '
+                'and respond thoughtfully. Feedback is rate-limited and only changes '
+                'the score gradually.</p></details>'
+            )
+    else:
+        trust_html = (
+            '<section class="trust-card" aria-label="Trust score">'
+            '<div class="trust-copy"><strong>Trust score temporarily unavailable</strong>'
+            '<span>This does not affect profile access.</span></div></section>'
+        )
+        trust_breakdown_html = ""
 
     name = esc(u.name or "Someone")
     _bu = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
@@ -739,6 +851,8 @@ async def profile_page(target_id: int, v: int = 0, e: int = 0, t: str = ""):
         .replace("__META__", " · ".join(meta_parts))
         .replace("__BIO__", bio_html)
         .replace("__TAGS__", tags_html)
+        .replace("__TRUST__", trust_html)
+        .replace("__TRUST_BREAKDOWN__", trust_breakdown_html)
         .replace("__BUTTON__", button_html)
     )
     return HTMLResponse(page)

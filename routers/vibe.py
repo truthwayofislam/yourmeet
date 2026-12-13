@@ -55,7 +55,7 @@ async def _fetch_question_from_ai() -> dict:
                 if start != -1 and end > start:
                     return json.loads(content[start:end])
     except Exception as e:
-        print(f"[VIBE] AI question failed: {e}")
+        print(f"[VIBE] AI question failed: {type(e).__name__}")
     return {"question": "Beach or mountains?", "option_a": "🏖 Beach", "option_b": "⛰ Mountains"}
 
 
@@ -183,7 +183,7 @@ async def _process_vibe_answer(match_id: int, answer: str, db, current_user):
             asked, matched = 1, 1 if matched_vibe else 0
         db.commit()
     except Exception as e:
-        print(f"[VIBE] score update failed: {e}")
+        print(f"[VIBE] score update failed: {type(e).__name__}")
         asked, matched = 0, 0
 
     percent = round(100 * matched / asked) if asked else None
@@ -219,7 +219,7 @@ async def _process_vibe_answer(match_id: int, answer: str, db, current_user):
                 question, other_choice, my_choice, matched_vibe, compat_text
             )
     except Exception as e:
-        print(f"[VIBE] notify failed: {e}")
+        print(f"[VIBE] notify failed: {type(e).__name__}")
 
     return JSONResponse({
         "ok": True,
@@ -265,7 +265,7 @@ async def send_vibe_question_to_match(bot, match_id: int, user1, user2):
         try:
             await bot.send_message(chat_id=tg_id, text=text, parse_mode="HTML", reply_markup=keyboard)
         except Exception as e:
-            print(f"[VIBE] send question failed: {e}")
+            print(f"[VIBE] send question failed: {type(e).__name__}")
 
 
 async def _notify_vibe_result(bot, user, other_user, question, my_choice, other_choice, matched, compat_text=""):
@@ -291,7 +291,7 @@ async def _notify_vibe_result(bot, user, other_user, question, my_choice, other_
     try:
         await bot.send_message(chat_id=user.telegram_id, text=text + compat_text, parse_mode="HTML")
     except Exception as e:
-        print(f"[VIBE] result notify failed: {e}")
+        print(f"[VIBE] result notify failed: {type(e).__name__}")
 
 
 # ── Mystery Mode ──────────────────────────────────────────────────────────────

@@ -57,13 +57,12 @@ async def admin_error_handler(update, context):
     from telegram.error import TimedOut, NetworkError, RetryAfter
     err = context.error
     if isinstance(err, (TimedOut, NetworkError)):
-        print(f"[ADMIN BOT] Transient error ignored: {err}")
+        print(f"[ADMIN BOT] Transient error ignored: {type(err).__name__}")
         return
     if isinstance(err, RetryAfter):
         print(f"[ADMIN BOT] Rate limited, retry after {err.retry_after}s")
         return
-    import traceback
-    print(f"[ADMIN BOT] Unhandled error: {traceback.format_exc()}")
+    print(f"[ADMIN BOT] Unhandled error: {type(err).__name__}")
 
 
 def _is_admin(update: Update) -> bool:
@@ -164,7 +163,7 @@ async def _send_pending_profile(bot, chat_id: str, user):
             )
             return
         except Exception as e:
-            print(f"[ADMIN BOT] send_photo failed: {e}")
+            print(f"[ADMIN BOT] send_photo failed: {type(e).__name__}")
     await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keyboard)
 
 
@@ -431,7 +430,7 @@ async def cmd_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except Exception as exc:
                 failed += 1
                 outcome = "failed"
-                print(f"[ADMIN BOT] broadcast send failed for {tg_id}: {exc}")
+                print(f"[ADMIN BOT] broadcast send failed for {tg_id}: {type(exc).__name__}")
 
             db = _get_db()
             try:
@@ -448,7 +447,7 @@ async def cmd_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 db.close()
             await asyncio.sleep(0.05)
     except Exception as exc:
-        print(f"[ADMIN BOT] broadcast failed: {exc}")
+        print(f"[ADMIN BOT] broadcast failed: {type(exc).__name__}")
         await _finish_broadcast(update_id, "failed", sent, failed)
         await update.message.reply_text(f"Broadcast stopped after an error. Sent: {sent} | Failed: {failed}")
         return
@@ -456,7 +455,7 @@ async def cmd_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         try:
             await bot.shutdown()
         except Exception as exc:
-            print(f"[ADMIN BOT] broadcast bot shutdown failed: {exc}")
+            print(f"[ADMIN BOT] broadcast bot shutdown failed: {type(exc).__name__}")
 
     db = _get_db()
     try:
@@ -785,7 +784,7 @@ async def cmd_revoke_premium(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("User not found.")
         return
     db.execute(
-        "UPDATE users SET is_premium=0, premium_until='', super_likes_left=1, daily_swipes=30, "
+        "UPDATE users SET is_premium=0, premium_until='', super_likes_left=1, daily_swipes=10, "
         "referral_reward_days=0 WHERE id=?",
         (user_id,),
     )
@@ -989,7 +988,7 @@ async def _notify_user(bot, db, user_id: int, string_key: str):
         notify_bot = Bot(token=main_bot_token) if main_bot_token else bot
         await notify_bot.send_message(chat_id=tg_id, text=s(lang, string_key), parse_mode="HTML")
     except Exception as e:
-        print(f"[ADMIN BOT] notify failed: {e}")
+        print(f"[ADMIN BOT] notify failed: {type(e).__name__}")
 
 
 async def _send_remind(tg_id: str, text: str, parse_mode: str = "HTML") -> bool:
@@ -1007,7 +1006,7 @@ async def _send_remind(tg_id: str, text: str, parse_mode: str = "HTML") -> bool:
         await Bot(token=main_bot_token).send_message(chat_id=tg_id, text=text, parse_mode=parse_mode)
         return True
     except Exception as e:
-        print(f"[ADMIN BOT] remind send failed to {tg_id}: {e}")
+        print(f"[ADMIN BOT] remind send failed to {tg_id}: {type(e).__name__}")
         return False
 
 
@@ -1034,12 +1033,12 @@ async def send_for_review(user_id: int, name: str, age: int, gender: str, city: 
                 )
                 return True
             except Exception as e:
-                print(f"[ADMIN BOT] send_for_review photo failed: {e}")
+                print(f"[ADMIN BOT] send_for_review photo failed: {type(e).__name__}")
         await bot.send_message(
             chat_id=ADMIN_TG_ID, text=text, parse_mode="HTML",
             reply_markup=keyboard
         )
         return True
     except Exception as e:
-        print(f"[ADMIN BOT] send_for_review failed: {e}")
+        print(f"[ADMIN BOT] send_for_review failed: {type(e).__name__}")
         return False
