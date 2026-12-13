@@ -1,0 +1,112 @@
+import os
+import secrets
+import sqlite3
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+os.environ.setdefault("SECRET_KEY", secrets.token_hex(32))
+
+import bot
+from strings import NEW_STRINGS, STRINGS, get
+
+
+class LocalizationTests(unittest.IsolatedAsyncioTestCase):
+    def test_translation_catalog_covers_every_supported_language(self):
+        supported = {code for _, code in bot.LANGUAGE_OPTIONS}
+        self.assertEqual(supported, set(STRINGS))
+
+        for key, translations in NEW_STRINGS.items():
+            with self.subTest(key=key):
+                self.assertEqual(set(translations), supported)
+
+    def test_dynamic_translation_placeholders_are_complete(self):
+        for lang in STRINGS:
+            with self.subTest(language=lang):
+                message = get(
+                    lang,
+                    "onboarding_terms",
+                    app_name="Vibely",
+                    terms_url="https://example.test/terms",
+                    privacy_url="https://example.test/privacy",
+                )
+                self.assertIn("https://example.test/terms", message)
+                self.assertIn("https://example.test/privacy", message)
+                self.assertNotIn("{terms_url}", message)
+                self.assertNotIn("{privacy_url}", message)
+
+    async def test_onboarding_language_is_saved_before_terms_are_accepted(self):
+        connection = sqlite3.connect(":memory:")
+        connection.execute(
+            """CREATE TABLE users (
+                   id INTEGER PRIMARY KEY,
+                   name TEXT,
+                   telegram_id TEXT UNIQUE,
+                   language TEXT DEFAULT 'en',
+                   terms_accepted INTEGER DEFAULT 0
+               )"""
+        )
+
+        class NonClosingConnection:
+            def execute(self, *args, **kwargs):
+                return connection.execute(*args, **kwargs)
+
+            def commit(self):
+                connection.commit()
+
+            def close(self):
+                pass
+
+        query = SimpleNamespace(
+            data="onboardlang:hi",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        update = SimpleNamespace(
+            callback_query=query,
+            effective_user=SimpleNamespace(id=123, first_name="Test"),
+        )
+
+        with patch("database.get_conn", return_value=NonClosingConnection()):
+            await bot.cb_onboarding_language(update, SimpleNamespace())
+
+        row = connection.execute(
+            "SELECT language, terms_accepted FROM users WHERE telegram_id='123'"
+        ).fetchone()
+        self.assertEqual(row, ("hi", 0))
+        query.edit_message_text.assert_awaited_once()
+        self.assertIn("शर्तें", query.edit_message_text.await_args.args[0])
+        connection.close()
+
+    async def test_new_start_displays_language_picker_before_terms(self):
+        message = SimpleNamespace(
+            reply_text=AsyncMock(return_value=SimpleNamespace(message_id=7))
+        )
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=123, language_code="en"),
+            effective_chat=SimpleNamespace(id=123),
+            message=message,
+        )
+        context = SimpleNamespace(args=[], user_data={})
+
+        with (
+            patch.object(bot, "_get_user", return_value=None),
+            patch.object(bot, "_cleanup_chat", new_callable=AsyncMock),
+            patch.object(bot, "_track_bot_message", new_callable=AsyncMock),
+        ):
+            await bot.cmd_start(update, context)
+
+        message.reply_text.assert_awaited_once()
+        args = message.reply_text.await_args
+        self.assertEqual(args.args[0], get("en", "choose_language"))
+        callback_data = [
+            button.callback_data
+            for row in args.kwargs["reply_markup"].inline_keyboard
+            for button in row
+        ]
+        self.assertTrue(callback_data)
+        self.assertTrue(all(value.startswith("onboardlang:") for value in callback_data))
+
+
+if __name__ == "__main__":
+    unittest.main()

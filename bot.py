@@ -23,6 +23,13 @@ from product import APP_NAME, TERMS_VERSION
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOTS_KEY", "")
 APP_URL = os.getenv("APP_URL", "")
+LANGUAGE_OPTIONS = [
+    ("🇬🇧 English", "en"), ("🇪🇸 Español", "es"), ("🇷🇺 Русский", "ru"),
+    ("🇰🇷 한국어", "ko"), ("🇨🇳 中文", "zh"), ("🇮🇩 Indonesia", "id"),
+    ("🇸🇦 العربية", "ar"), ("🇧🇷 Português", "pt"), ("🇫🇷 Français", "fr"),
+    ("🇩🇪 Deutsch", "de"), ("🇹🇷 Türkçe", "tr"), ("🇮🇹 Italiano", "it"),
+    ("🇯🇵 日本語", "ja"), ("🇮🇳 हिंदी", "hi"),
+]
 
 # Conversation states
 (
@@ -66,6 +73,9 @@ def build_bot() -> Application:
             # the user's first message falls through to handle_message,
             # leaving every new signup stuck at the name step.
             PrivateCallbackQueryHandler(cb_terms_accept, pattern=r"^terms:accept$"),
+            PrivateCallbackQueryHandler(
+                cb_onboarding_language, pattern=r"^onboardlang:"
+            ),
             CommandHandler("editprofile", cmd_edit_profile, filters=PRIV),
         ],
         states={
@@ -322,6 +332,15 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = _get_user(tg_id)
     if user:
         lang = user.language or lang
+    else:
+        await _cleanup_chat(ctx, update.effective_chat.id)
+        sent = await update.message.reply_text(
+            s(lang, "choose_language"),
+            reply_markup=_language_keyboard("onboardlang:"),
+        )
+        ctx.user_data["last_keyboard_msg_id"] = sent.message_id
+        await _track_bot_message(ctx, sent.message_id)
+        return ConversationHandler.END
 
     # Terms not accepted
     if (
@@ -329,16 +348,18 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         or not getattr(user, "terms_accepted", 0)
         or int(getattr(user, "terms_version", 0) or 0) < TERMS_VERSION
     ):
-        text = (
-            f"👋 Welcome to <b>{APP_NAME}</b>! 💜\n\n"
-            "Meet new people, find your vibe, and connect only when interest is mutual.\n\n"
-            "<b>Before you start:</b>\n"
-            f"• <a href='{APP_URL}/terms'>Terms of Service</a>\n"
-            f"• <a href='{APP_URL}/privacy'>Privacy Policy</a>\n\n"
-            "✅ Tap <b>I Agree</b> to confirm you are <b>18 or older</b> and agree to the updated terms."
+        text = s(
+            lang,
+            "onboarding_terms",
+            app_name=APP_NAME,
+            terms_url=f"{APP_URL}/terms",
+            privacy_url=f"{APP_URL}/privacy",
         )
         keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ I’m 18+ — Let’s go", callback_data="terms:accept"),
+            InlineKeyboardButton(
+                s(lang, "terms_accept_button"),
+                callback_data="terms:accept",
+            ),
         ]])
         await _cleanup_chat(ctx, update.effective_chat.id)
         sent = await update.message.reply_text(text, parse_mode="HTML",
@@ -354,7 +375,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         or not parse_preferences(getattr(user, "interested_in", ""))
     ):
         m = await update.message.reply_text(
-            "👋 Welcome back! Let's complete your profile.\n\nWhat's your <b>name</b>?",
+            s(lang, "setup_name_prompt"),
             parse_mode="HTML"
         )
         _save_setup_data(tg_id, msg_id=m.message_id)
@@ -405,6 +426,8 @@ async def cb_terms_accept(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             (tg_user.first_name or "User", tg_id, lang, 1, TERMS_VERSION),
         )
     else:
+        from database import row_to_user
+        lang = row_to_user(row).language or lang
         db.execute(
             "UPDATE users SET terms_accepted=1, terms_version=? WHERE telegram_id=?",
             (TERMS_VERSION, tg_id),
@@ -414,11 +437,51 @@ async def cb_terms_accept(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # Edit same message — set last_bot_msg so setup chain continues on this message
     await query.edit_message_text(
-        f"✅ <b>Terms accepted!</b>\n\nLet’s set up your <b>{APP_NAME}</b> profile. What should we call you?",
+        s(lang, "terms_accepted_setup_name", app_name=APP_NAME),
         parse_mode="HTML"
     )
     _save_setup_data(tg_id, msg_id=query.message.message_id)
     return SETUP_NAME
+
+
+async def cb_onboarding_language(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    lang = query.data.split(":", 1)[1]
+    if lang not in {code for _, code in LANGUAGE_OPTIONS}:
+        await query.answer("Please choose a language from the list.", show_alert=True)
+        return ConversationHandler.END
+
+    await query.answer()
+    tg_user = update.effective_user
+    tg_id = str(tg_user.id)
+    from database import get_conn
+    db = get_conn()
+    db.execute(
+        "INSERT OR IGNORE INTO users (name, telegram_id, language) VALUES (?,?,?)",
+        (tg_user.first_name or "User", tg_id, lang),
+    )
+    db.execute("UPDATE users SET language=? WHERE telegram_id=?", (lang, tg_id))
+    db.commit()
+    db.close()
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            s(lang, "terms_accept_button"),
+            callback_data="terms:accept",
+        ),
+    ]])
+    await query.edit_message_text(
+        s(
+            lang,
+            "onboarding_terms",
+            app_name=APP_NAME,
+            terms_url=f"{APP_URL}/terms",
+            privacy_url=f"{APP_URL}/privacy",
+        ),
+        parse_mode="HTML",
+        reply_markup=keyboard,
+    )
+    return ConversationHandler.END
 
 
 async def cb_setup_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1786,23 +1849,25 @@ async def cmd_confirm_delete(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _track_bot_message(ctx, sent.message_id)
 
 
+def _language_keyboard(callback_prefix="lang:"):
+    buttons = [
+        [InlineKeyboardButton(name, callback_data=f"{callback_prefix}{code}")]
+        for name, code in LANGUAGE_OPTIONS
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+
 async def cmd_language(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try:
         await update.message.delete()
     except Exception:
         pass
-    langs = [
-        ("🇬🇧 English", "en"), ("🇪🇸 Español", "es"), ("🇷🇺 Русский", "ru"),
-        ("🇰🇷 한국어", "ko"), ("🇨🇳 中文", "zh"), ("🇮🇩 Indonesia", "id"),
-        ("🇸🇦 العربية", "ar"), ("🇧🇷 Português", "pt"), ("🇫🇷 Français", "fr"),
-        ("🇩🇪 Deutsch", "de"), ("🇹🇷 Türkçe", "tr"), ("🇮🇹 Italiano", "it"),
-        ("🇯🇵 日本語", "ja"), ("🇮🇳 हिंदी", "hi"),
-    ]
-    buttons = [[InlineKeyboardButton(name, callback_data=f"lang:{code}")] for name, code in langs]
+    user = _get_user(str(update.effective_user.id))
+    lang = (user.language if user else _lang(update)) or "en"
     await _cleanup_chat(ctx, update.effective_chat.id)
     sent = await update.message.reply_text(
-        "🌐 Choose your language:",
-        reply_markup=InlineKeyboardMarkup(buttons)
+        s(lang, "choose_language"),
+        reply_markup=_language_keyboard(),
     )
     ctx.user_data["last_keyboard_msg_id"] = sent.message_id
     await _track_bot_message(ctx, sent.message_id)
@@ -2709,6 +2774,9 @@ async def cb_language(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     lang = query.data.split(":")[1]
+    if lang not in {code for _, code in LANGUAGE_OPTIONS}:
+        await query.edit_message_text("Please choose a language from the list.")
+        return
     tg_id = str(update.effective_user.id)
     from database import get_conn
     db = get_conn()
