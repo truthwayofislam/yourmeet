@@ -21,6 +21,11 @@ from matching import (
     parse_preferences,
 )
 from product import APP_NAME, TERMS_VERSION
+from telegram_delivery import (
+    clear_blocked_recipient,
+    is_known_blocked_recipient,
+    remember_if_forbidden,
+)
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOTS_KEY", "")
 APP_URL = os.getenv("APP_URL", "")
@@ -177,6 +182,7 @@ async def touch_user_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     actor = update.effective_user
     if not actor or actor.is_bot:
         return
+    clear_blocked_recipient(actor.id)
     from database import get_conn
     db = None
     try:
@@ -3204,12 +3210,40 @@ async def cb_filter(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cb_vibe(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     parts = query.data.split(":")
-    if len(parts) != 3:
+    if len(parts) == 3:
+        await query.answer(
+            "This vibe question expired. Please open the latest one.",
+            show_alert=True,
+        )
         return
-    match_id = int(parts[1])
-    answer = parts[2]
+    await query.answer()
+    if len(parts) != 5:
+        return
+    try:
+        match_id = int(parts[1])
+        if match_id <= 0:
+            return
+    except (TypeError, ValueError):
+        return
+    request_data = {"answer": parts[-1]}
+    if len(parts) == 5:
+        compact_date, concept_id = parts[2], parts[3]
+        if (
+            len(compact_date) != 8
+            or not compact_date.isdigit()
+            or not concept_id
+            or len(concept_id) > 40
+        ):
+            return
+        request_data.update({
+            "question_date": (
+                f"{compact_date[:4]}-{compact_date[4:6]}-{compact_date[6:]}"
+            ),
+            "concept_id": concept_id,
+        })
+    if request_data["answer"] not in {"a", "b"}:
+        return
     tg_id = str(update.effective_user.id)
     from database import get_conn, row_to_user, USER_COLS
     db = get_conn()
@@ -3221,7 +3255,12 @@ async def cb_vibe(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     from routers.vibe import submit_vibe_answer
     vibe_db = get_conn()
     try:
-        result = await submit_vibe_answer(match_id, {"answer": answer}, db=vibe_db, current_user=user)
+        result = await submit_vibe_answer(
+            match_id,
+            request_data,
+            db=vibe_db,
+            current_user=user,
+        )
     finally:
         vibe_db.close()
     await query.edit_message_reply_markup(reply_markup=None)
@@ -3670,6 +3709,13 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     db.close()
     if forwarded == "loop_paused":
         return
+    if forwarded == "recipient_unreachable":
+        sent = await update.message.reply_text(
+            "⚠️ Telegram couldn't deliver your message to this match. "
+            "Your chat is still open, but the message wasn't sent."
+        )
+        await _track_bot_message(ctx, sent.message_id)
+        return
     if not forwarded:
         await _cleanup_chat(ctx, update.effective_chat.id)
         sent = await update.message.reply_text(
@@ -3682,7 +3728,11 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def notify_like(bot, target, liker, premium: bool, is_super: bool = False):
     """Notify users about likes while honoring the Premium visibility rules."""
-    if not target.telegram_id:
+    if (
+        not target.telegram_id
+        or getattr(target, "is_blocked", False)
+        or is_known_blocked_recipient(target.telegram_id)
+    ):
         return
     lang = (target.language or "en") or "en"
     name = liker.name or "Someone"
@@ -3728,11 +3778,20 @@ async def notify_like(bot, target, liker, premium: bool, is_super: bool = False)
             parse_mode="HTML",
         )
     except Exception as e:
-        print(f"[BOT] notify_like failed: {type(e).__name__}")
+        if remember_if_forbidden(target.telegram_id, error=e):
+            return
+        _ERROR_LOGGER.error(
+            "like notification failed error_type=%s",
+            type(e).__name__,
+        )
 
 
 async def notify_match(bot, user, matched_with):
-    if not user.telegram_id:
+    if (
+        not user.telegram_id
+        or getattr(user, "is_blocked", False)
+        or is_known_blocked_recipient(user.telegram_id)
+    ):
         return
     lang = user.language or "en"
     text = s(lang, "match_notify", name=esc(matched_with.name))
@@ -3743,7 +3802,12 @@ async def notify_match(bot, user, matched_with):
             parse_mode="HTML",
         )
     except Exception as e:
-        print(f"[BOT] notify_match failed: {type(e).__name__}")
+        if remember_if_forbidden(user.telegram_id, error=e):
+            return
+        _ERROR_LOGGER.error(
+            "match notification failed error_type=%s",
+            type(e).__name__,
+        )
 
 
 # ── Referral ──────────────────────────────────────────────────────────────────

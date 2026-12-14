@@ -70,6 +70,11 @@ class FeatureStoreTests(unittest.TestCase):
                     "interaction_events",
                     "profile_vibe_questions",
                     "profile_vibe_answers",
+                    "daily_vibe_questions",
+                    "daily_match_vibe_answers",
+                    "daily_vibe_profile_answers",
+                    "daily_vibe_comparisons",
+                    "daily_vibe_scores",
                     "candidate_cache",
                     "compatibility_cache",
                     "step_state",
@@ -88,6 +93,9 @@ class FeatureStoreTests(unittest.TestCase):
                 {
                     "idx_interaction_actor_time",
                     "idx_profile_vibe_answers_user_question",
+                    "idx_daily_vibe_questions_expiry",
+                    "idx_daily_vibe_answers_user_slot",
+                    "idx_daily_match_vibe_answers_pair",
                     "idx_candidate_cache_user_rank",
                     "idx_candidate_cache_expiry",
                     "idx_outbox_pending_time",
@@ -155,7 +163,7 @@ class FeatureStoreTests(unittest.TestCase):
                 ).fetchone(),
                 (75, 0),
             )
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
 
     def test_application_database_init_creates_the_turso_feature_event_sink(self):
         connection = sqlite3.connect(":memory:")
@@ -340,6 +348,105 @@ class FeatureStoreTests(unittest.TestCase):
             )
         self.assertEqual(self.store.pending_outbox_count(), 1)
 
+    def test_daily_vibe_answers_align_across_languages_and_batch_sync_once(self):
+        question = {
+            "utc_date": "2026-12-14",
+            "concept_id": "values_security_growth",
+            "language": "hi",
+            "version": 1,
+            "category": "personality_values",
+            "question": "कठिन समय में आपके लिए क्या ज़रूरी है?",
+            "option_a": "स्थिरता",
+            "option_b": "विकास",
+        }
+        cached = self.store.cache_daily_vibe_question(question)
+        self.store.seed_daily_vibe_score(45, 4, 2)
+        self.assertEqual(cached["language"], "hi")
+        self.assertEqual(
+            self.store.get_daily_vibe_question(
+                "2026-12-14", "values_security_growth", "hi", 1
+            ),
+            cached,
+        )
+
+        first = self.store.record_daily_match_vibe_answer(
+            user_id=7,
+            partner_id=8,
+            match_id=45,
+            utc_date="2026-12-14",
+            concept_id="values_security_growth",
+            version=1,
+            answer_key="security",
+            tags=["security", "stability"],
+            language="hi",
+            event_id="daily-vibe-45-7-2026-12-14-values",
+        )
+        self.assertTrue(first["waiting"])
+        second = self.store.record_daily_match_vibe_answer(
+            user_id=8,
+            partner_id=7,
+            match_id=45,
+            utc_date="2026-12-14",
+            concept_id="values_security_growth",
+            version=1,
+            answer_key="security",
+            tags=["security", "stability"],
+            language="es",
+            event_id="daily-vibe-45-8-2026-12-14-values",
+        )
+        self.assertEqual(
+            second,
+            {
+                "already_answered": False,
+                "waiting": False,
+                "matched": True,
+                "partner_answer_key": "security",
+                "asked": 5,
+                "matched_count": 3,
+            },
+        )
+        replay = self.store.record_daily_match_vibe_answer(
+            user_id=8,
+            partner_id=7,
+            match_id=45,
+            utc_date="2026-12-14",
+            concept_id="values_security_growth",
+            version=1,
+            answer_key="security",
+            tags=["security", "stability"],
+            language="es",
+            event_id="daily-vibe-45-8-2026-12-14-values",
+        )
+        self.assertTrue(replay["already_answered"])
+        self.assertEqual(
+            self.store.get_daily_match_vibe_answer(
+                45, 8, "2026-12-14", "values_security_growth"
+            ),
+            {"answer_key": "security", "language": "es"},
+        )
+        self.assertEqual(
+            self.store.get_daily_vibe_profile_answers(7)["daily:values_security_growth"],
+            {
+                "version": 1,
+                "answer_key": "security",
+                "tags": ["security", "stability"],
+            },
+        )
+        self.assertEqual(self.store.pending_outbox_count(), 2)
+
+        remote = self.remote_database()
+        try:
+            self.assertEqual(self.store.sync_outbox_once(remote), 2)
+            self.assertEqual(
+                remote.execute(
+                    "SELECT COUNT(*) FROM feature_events "
+                    "WHERE entity_type='daily_vibe.answer'"
+                ).fetchone()[0],
+                2,
+            )
+        finally:
+            remote.close()
+
     def test_new_question_version_deactivates_old_answer(self):
         self.store.seed_profile_vibe_questions([
             {
@@ -397,11 +504,46 @@ class FeatureStoreTests(unittest.TestCase):
             connection.execute(
                 "INSERT INTO trust_scores (user_id,score) VALUES (1,75)"
             )
+            connection.execute(
+                """INSERT INTO daily_vibe_questions
+                   (utc_date,concept_id,language,version,category,question,
+                    option_a,option_b)
+                   VALUES ('2000-01-01','old','en',1,'humor','Old?','A','B')"""
+            )
+            connection.execute(
+                """INSERT INTO daily_match_vibe_answers
+                   (match_id,user_id,utc_date,concept_id,version,answer_key,language)
+                   VALUES (1,7,'2000-01-01','pending',1,'a','en'),
+                          (2,8,'2000-01-01','synced',1,'b','es')"""
+            )
+            connection.execute(
+                """INSERT INTO daily_vibe_comparisons
+                   (match_id,utc_date,concept_id,matched)
+                   VALUES (1,'2000-01-01','pending',1),
+                          (2,'2000-01-01','synced',0)"""
+            )
+            connection.execute(
+                """INSERT INTO outbox
+                   (event_id,entity_type,entity_id,payload_json,status)
+                   VALUES ('daily-vibe:1:7:2000-01-01:pending',
+                           'daily_vibe.answer','7:1:2000-01-01:pending','{}','pending'),
+                          ('daily-vibe:2:8:2000-01-01:synced',
+                           'daily_vibe.answer','8:2:2000-01-01:synced','{}','synced')"""
+            )
         self.store.prune_threshold_bytes = 0
 
         removed = self.store.prune_expired_caches()
 
-        self.assertEqual(removed, {"candidate_cache": 1, "compatibility_cache": 1})
+        self.assertEqual(
+            removed,
+            {
+                "candidate_cache": 1,
+                "compatibility_cache": 1,
+                "daily_vibe_questions": 1,
+                "daily_match_vibe_answers": 1,
+                "daily_vibe_comparisons": 1,
+            },
+        )
         with sqlite3.connect(self.store.path) as connection:
             self.assertEqual(
                 connection.execute("SELECT candidate_id FROM candidate_cache").fetchall(),
@@ -414,11 +556,23 @@ class FeatureStoreTests(unittest.TestCase):
                 connection.execute(
                     "SELECT COUNT(*) FROM outbox WHERE status='pending'"
                 ).fetchone()[0],
-                1,
+                2,
             )
             self.assertEqual(
                 connection.execute("SELECT COUNT(*) FROM trust_scores").fetchone()[0],
                 1,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT concept_id FROM daily_match_vibe_answers"
+                ).fetchall(),
+                [("pending",)],
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT concept_id FROM daily_vibe_comparisons"
+                ).fetchall(),
+                [("pending",)],
             )
 
     def test_hard_cap_rejects_optional_write_without_corrupting_outbox(self):

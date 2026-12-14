@@ -1,21 +1,27 @@
-import os
-import json
-import httpx
-from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends
+import logging
+from datetime import date, datetime, timedelta, timezone
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from database import get_db, get_conn
 from routers.auth import get_current_user
 from textsafe import esc
 import ratelimit
+from feature_store import get_feature_store
+from telegram_delivery import (
+    is_known_blocked_recipient,
+    remember_if_forbidden,
+)
+from strings import get as s
+from vibe_matching import (
+    DAILY_QUESTION_VERSION,
+    daily_question_for_date,
+    language_name,
+    normalize_language,
+)
 
 router = APIRouter()
-
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-# llama-3.3-70b-versatile was deprecated/removed by Groq — every request 404s
-# and vibe questions silently fall back to the two hardcoded defaults.
-MODEL = "openai/gpt-oss-120b"
+_ERROR_LOGGER = logging.getLogger("vibely.errors")
 
 
 def _parse_dt(value) -> datetime | None:
@@ -30,85 +36,120 @@ def _parse_dt(value) -> datetime | None:
 
 # ── Vibe Check ────────────────────────────────────────────────────────────────
 
-async def _fetch_question_from_ai() -> dict:
-    """Ask AI to generate a light question for people getting to know each other."""
-    if not GROQ_API_KEY:
-        return {"question": "Night owl or early bird?", "option_a": "🦉 Night owl", "option_b": "🐦 Early bird"}
-    prompt = (
-        "Generate one short, fun, respectful either/or question for adults getting to know each other. "
-        "Focus on interests, preferences, or everyday life. Avoid sexual content and invasive questions. "
-        "Return ONLY valid JSON like this: "
-        '{"question": "...", "option_a": "emoji + short text", "option_b": "emoji + short text"} '
-        "No explanation. Just JSON."
+def _utc_today():
+    return datetime.now(timezone.utc).date()
+
+
+def _canonical_question(slot):
+    return {
+        "question": slot["question"],
+        "option_a": slot["option_a"]["label"],
+        "option_b": slot["option_b"]["label"],
+    }
+
+
+async def ensure_today_question(db=None, language="en", store=None, when=None):
+    """Return a cached localized translation for today's shared question slot."""
+    store = store or get_feature_store()
+    question_date = when or _utc_today()
+    if isinstance(question_date, str):
+        question_date = date.fromisoformat(question_date)
+    if isinstance(question_date, datetime):
+        question_date = question_date.date()
+    slot = daily_question_for_date(question_date)
+    requested_language = normalize_language(language)
+    cached = store.get_daily_vibe_question(
+        slot["date"],
+        slot["concept_id"],
+        requested_language,
+        DAILY_QUESTION_VERSION,
     )
-    try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-                json={"model": MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": 0.9},
+    if cached:
+        return cached
+
+    content_language = requested_language
+    localized = (
+        _canonical_question(slot) if requested_language == "en" else None
+    )
+    if localized is None:
+        try:
+            from ai_router import generate_vibe_question
+            localized = await generate_vibe_question(
+                language_name(requested_language), _canonical_question(slot)
             )
-            if resp.status_code == 200:
-                content = resp.json()["choices"][0]["message"]["content"].strip()
-                start = content.find("{")
-                end = content.rfind("}") + 1
-                if start != -1 and end > start:
-                    return json.loads(content[start:end])
-    except Exception as e:
-        print(f"[VIBE] AI question failed: {type(e).__name__}")
-    return {"question": "Beach or mountains?", "option_a": "🏖 Beach", "option_b": "⛰ Mountains"}
-
-
-def _get_or_create_today_question(db) -> dict:
-    """Get today's question from DB, or generate a new one."""
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    row = db.execute("SELECT question, option_a, option_b FROM vibe_questions WHERE date=?", (today,)).fetchone()
-    if row:
-        return {"question": row[0], "option_a": row[1], "option_b": row[2], "date": today}
-    return None
-
-
-async def ensure_today_question(db) -> dict:
-    """Ensure today's question exists, generate if not."""
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    existing = _get_or_create_today_question(db)
-    if existing:
-        return existing
-    q = await _fetch_question_from_ai()
-    try:
-        db.execute(
-            "INSERT OR IGNORE INTO vibe_questions (question, option_a, option_b, date) VALUES (?,?,?,?)",
-            (q["question"], q["option_a"], q["option_b"], today),
-        )
-        db.commit()
-    except Exception:
-        pass
-    return {**q, "date": today}
+        except Exception as exc:
+            _ERROR_LOGGER.warning(
+                "vibe question localization unavailable error_type=%s",
+                type(exc).__name__,
+            )
+    if not localized:
+        content_language = "en"
+        localized = _canonical_question(slot)
+    return store.cache_daily_vibe_question({
+        "utc_date": slot["date"],
+        "concept_id": slot["concept_id"],
+        "language": requested_language,
+        "content_language": content_language,
+        "version": DAILY_QUESTION_VERSION,
+        "category": slot["category"],
+        **localized,
+    })
 
 
 @router.get("/api/vibe/question")
-async def get_vibe_question(db=Depends(get_db), current_user=Depends(get_current_user)):
+async def get_vibe_question(
+    request: Request,
+    current_user=Depends(get_current_user),
+):
     if not current_user:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    q = await ensure_today_question(db)
+    requested_language = (
+        getattr(current_user, "language", "")
+        or request.headers.get("accept-language", "")
+    )
+    q = await ensure_today_question(None, requested_language)
     return JSONResponse(q)
 
 
 class VibeAnswerBody(BaseModel):
     answer: str
+    question_date: str | None = None
+    concept_id: str | None = None
 
 @router.post("/api/vibe/answer/{match_id}")
 async def submit_vibe_answer_route(match_id: int, body: VibeAnswerBody, db=Depends(get_db), current_user=Depends(get_current_user)):
-    return await _process_vibe_answer(match_id, body.answer, db, current_user)
+    return await _process_vibe_answer(
+        match_id,
+        body.answer,
+        db,
+        current_user,
+        question_date=body.question_date,
+        concept_id=body.concept_id,
+    )
 
 
 async def submit_vibe_answer(match_id: int, request_data: dict, db, current_user):
     """Called directly from bot — not an HTTP route."""
     answer = request_data.get("answer", "")
-    return await _process_vibe_answer(match_id, answer, db, current_user)
+    return await _process_vibe_answer(
+        match_id,
+        answer,
+        db,
+        current_user,
+        question_date=request_data.get("question_date"),
+        concept_id=request_data.get("concept_id"),
+    )
 
 
-async def _process_vibe_answer(match_id: int, answer: str, db, current_user):
+async def _process_vibe_answer(
+    match_id: int,
+    answer: str,
+    db,
+    current_user,
+    *,
+    question_date=None,
+    concept_id=None,
+):
     if not current_user:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if answer not in ("a", "b"):
@@ -125,109 +166,146 @@ async def _process_vibe_answer(match_id: int, answer: str, db, current_user):
     if not ratelimit.allow(f"vibe:{current_user.id}", 10, 60):
         return JSONResponse({"error": "rate_limited"}, status_code=429)
 
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-
-    # One answer per user per DAY: the date check keeps the spam guard while
-    # letting users answer each new day's question (a bare user_id check would
-    # block them forever after day one).
-    already = db.execute(
-        "SELECT answer FROM vibe_answers WHERE match_id=? AND user_id=? AND date=?",
-        (match_id, current_user.id, today),
-    ).fetchone()
-    if already:
-        return JSONResponse({"ok": True, "already_answered": True})
-
-    # Save answer (stamped with today's date so comparisons stay same-day)
     try:
-        db.execute(
-            "INSERT OR REPLACE INTO vibe_answers (match_id, user_id, answer, date) VALUES (?,?,?,?)",
-            (match_id, current_user.id, answer, today),
-        )
-        db.commit()
-    except Exception:
-        pass
+        selected_date = date.fromisoformat(question_date) if question_date else _utc_today()
+        if selected_date > _utc_today():
+            return JSONResponse({"error": "invalid_question_date"}, status_code=400)
+        slot = daily_question_for_date(selected_date)
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "invalid_question"}, status_code=400)
+    if concept_id and concept_id != slot["concept_id"]:
+        return JSONResponse({"error": "invalid_question"}, status_code=400)
+    concept_id = slot["concept_id"]
 
-    # Both must have answered TODAY — a stale answer from a previous day must
-    # never be compared against today's question.
     other_id = match[1] if match[0] == current_user.id else match[0]
-    other_answer_row = db.execute(
-        "SELECT answer FROM vibe_answers WHERE match_id=? AND user_id=? AND date=?",
-        (match_id, other_id, today),
-    ).fetchone()
+    language = normalize_language(getattr(current_user, "language", ""))
+    store = get_feature_store()
+    try:
+        question = await ensure_today_question(
+            db, language, store, selected_date
+        )
+        if store.get_daily_vibe_score(match_id) is None:
+            legacy_score = db.execute(
+                "SELECT asked,matched FROM vibe_scores WHERE match_id=?",
+                (match_id,),
+            ).fetchone()
+            store.seed_daily_vibe_score(
+                match_id,
+                legacy_score[0] if legacy_score else 0,
+                legacy_score[1] if legacy_score else 0,
+            )
+        selected_option = slot["option_a"] if answer == "a" else slot["option_b"]
+        event_id = (
+            f"daily-vibe:{match_id}:{current_user.id}:"
+            f"{selected_date.isoformat()}:{concept_id}"
+        )
+        result = store.record_daily_match_vibe_answer(
+            user_id=current_user.id,
+            partner_id=other_id,
+            match_id=match_id,
+            utc_date=selected_date.isoformat(),
+            concept_id=concept_id,
+            version=slot["version"],
+            answer_key=selected_option["key"],
+            tags=selected_option["tags"],
+            language=question["language"],
+            event_id=event_id,
+        )
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "daily vibe answer unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        return JSONResponse({"error": "vibe_storage_unavailable"}, status_code=503)
 
-    if not other_answer_row:
+    if result.get("already_answered"):
+        return JSONResponse({"ok": True, "already_answered": True})
+    if result.get("waiting"):
         return JSONResponse({"ok": True, "waiting": True})
 
-    # Both answered — compare
-    my_answer = answer
-    other_answer = other_answer_row[0]
-    matched_vibe = my_answer == other_answer
-
-    # Running compatibility score for this pair — exactly one comparison per
-    # day per pair (both-answered-today is the only path here).
-    try:
-        score_row = db.execute(
-            "SELECT asked, matched FROM vibe_scores WHERE match_id=?", (match_id,)
-        ).fetchone()
-        if score_row:
-            db.execute(
-                "UPDATE vibe_scores SET asked=asked+1, matched=matched+? WHERE match_id=?",
-                (1 if matched_vibe else 0, match_id),
-            )
-            asked, matched = score_row[0] + 1, score_row[1] + (1 if matched_vibe else 0)
-        else:
-            db.execute(
-                "INSERT INTO vibe_scores (match_id, asked, matched) VALUES (?,?,?)",
-                (match_id, 1, 1 if matched_vibe else 0),
-            )
-            asked, matched = 1, 1 if matched_vibe else 0
-        db.commit()
-    except Exception as e:
-        print(f"[VIBE] score update failed: {type(e).__name__}")
-        asked, matched = 0, 0
-
+    matched_vibe = result["matched"]
+    partner_answer_key = result["partner_answer_key"]
+    asked = result["asked"]
+    matched = result["matched_count"]
     percent = round(100 * matched / asked) if asked else None
-    compat_text = ""
-    if percent is not None:
-        compat_text = (
-            f"\n\n💞 <b>Vibe compatibility: {percent}%</b> "
-            f"({matched} of {asked} questions matched)"
-        )
+    my_answer_key = selected_option["key"]
+    my_choice = (
+        question["option_a"]
+        if my_answer_key == slot["option_a"]["key"]
+        else question["option_b"]
+    )
+    my_partner_choice = (
+        question["option_a"]
+        if partner_answer_key == slot["option_a"]["key"]
+        else question["option_b"]
+    )
 
-    # Get question for context
-    q_row = db.execute("SELECT question, option_a, option_b FROM vibe_questions WHERE date=?", (today,)).fetchone()
-    question = q_row[0] if q_row else ""
-    option_a = q_row[1] if q_row else "A"
-    option_b = q_row[2] if q_row else "B"
-
-    my_choice = option_a if my_answer == "a" else option_b
-    other_choice = option_a if other_answer == "a" else option_b
-
-    # Notify both via bot
     try:
         from main import bot_app
         from database import row_to_user, USER_COLS
         cols = ", ".join(USER_COLS)
-        other_user = row_to_user(db.execute(f"SELECT {cols} FROM users WHERE id=?", (other_id,)).fetchone())
+        other_user = row_to_user(
+            db.execute(
+                f"SELECT {cols} FROM users WHERE id=?",
+                (other_id,),
+            ).fetchone()
+        )
+        other_language = normalize_language(
+            getattr(other_user, "language", "") if other_user else ""
+        )
+        other_question = await ensure_today_question(
+            db, other_language, store, selected_date
+        )
+        other_user_choice = (
+            other_question["option_a"]
+            if partner_answer_key == slot["option_a"]["key"]
+            else other_question["option_b"]
+        )
+        other_partner_choice = (
+            other_question["option_a"]
+            if my_answer_key == slot["option_a"]["key"]
+            else other_question["option_b"]
+        )
         if bot_app and other_user:
             await _notify_vibe_result(
-                bot_app.bot, current_user, other_user,
-                question, my_choice, other_choice, matched_vibe, compat_text
+                bot_app.bot,
+                current_user,
+                other_user,
+                question["question"],
+                my_choice,
+                my_partner_choice,
+                matched_vibe,
+                percent,
+                matched,
+                asked,
             )
             await _notify_vibe_result(
-                bot_app.bot, other_user, current_user,
-                question, other_choice, my_choice, matched_vibe, compat_text
+                bot_app.bot,
+                other_user,
+                current_user,
+                other_question["question"],
+                other_user_choice,
+                other_partner_choice,
+                matched_vibe,
+                percent,
+                matched,
+                asked,
             )
-    except Exception as e:
-        print(f"[VIBE] notify failed: {type(e).__name__}")
+    except Exception as exc:
+        _ERROR_LOGGER.warning(
+            "daily vibe result notification failed error_type=%s",
+            type(exc).__name__,
+        )
 
     return JSONResponse({
         "ok": True,
         "waiting": False,
         "matched_vibe": matched_vibe,
         "my_choice": my_choice,
-        "other_choice": other_choice,
-        "question": question,
+        "other_choice": my_partner_choice,
+        "question": question["question"],
+        "question_date": selected_date.isoformat(),
+        "concept_id": concept_id,
         "compatibility": {
             "asked": asked,
             "matched": matched,
@@ -237,61 +315,117 @@ async def _process_vibe_answer(match_id: int, answer: str, db, current_user):
 
 
 async def send_vibe_question_to_match(bot, match_id: int, user1, user2):
-    """Called after a match is created — send vibe check question to both users via bot."""
-    db = get_conn()
-    try:
-        q = await ensure_today_question(db)
-    finally:
-        db.close()
-    BOT_TOKEN = os.getenv("TELEGRAM_BOTS_KEY", "")
-    if not BOT_TOKEN:
-        return
-    text = (
-        f"🎯 <b>Vibe Check!</b>\n\n"
-        f"<b>{esc(q['question'])}</b>\n\n"
-        f"Reply with your choice:\n"
-        f"A — {esc(q['option_a'])}\n"
-        f"B — {esc(q['option_b'])}\n\n"
-        f"<i>Your match will see the result once both answer!</i>"
-    )
+    """Send same daily question concept in each matched user's language."""
+    store = get_feature_store()
+    question_date = _utc_today()
+    slot = daily_question_for_date(question_date)
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton(q["option_a"], callback_data=f"vibe:{match_id}:a"),
-        InlineKeyboardButton(q["option_b"], callback_data=f"vibe:{match_id}:b"),
-    ]])
-    for tg_id in [user1.telegram_id, user2.telegram_id]:
-        if not tg_id:
+    for user in (user1, user2):
+        tg_id = user.telegram_id
+        if (
+            not tg_id
+            or getattr(user, "is_blocked", False)
+            or is_known_blocked_recipient(tg_id)
+        ):
             continue
-        try:
-            await bot.send_message(chat_id=tg_id, text=text, parse_mode="HTML", reply_markup=keyboard)
-        except Exception as e:
-            print(f"[VIBE] send question failed: {type(e).__name__}")
-
-
-async def _notify_vibe_result(bot, user, other_user, question, my_choice, other_choice, matched, compat_text=""):
-    if not user.telegram_id:
-        return
-    if matched:
+        question = await ensure_today_question(
+            None,
+            getattr(user, "language", ""),
+            store,
+            question_date,
+        )
+        callback_date = question_date.strftime("%Y%m%d")
         text = (
-            f"✨ <b>Vibe Match!</b>\n\n"
-            f"You and <b>{esc(other_user.name)}</b> both chose the same!\n\n"
-            f"❓ {esc(question)}\n"
-            f"✅ You both: <b>{esc(my_choice)}</b>\n\n"
-            f"Great minds think alike! 💕"
+            f"🎯 <b>Vibe Check</b>\n\n"
+            f"<b>{esc(question['question'])}</b>\n\n"
+            f"A — {esc(question['option_a'])}\n"
+            f"B — {esc(question['option_b'])}"
+        )
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                question["option_a"],
+                callback_data=(
+                    f"vibe:{match_id}:{callback_date}:"
+                    f"{slot['concept_id']}:a"
+                ),
+            ),
+            InlineKeyboardButton(
+                question["option_b"],
+                callback_data=(
+                    f"vibe:{match_id}:{callback_date}:"
+                    f"{slot['concept_id']}:b"
+                ),
+            ),
+        ]])
+        try:
+            await bot.send_message(
+                chat_id=tg_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        except Exception as exc:
+            if not remember_if_forbidden(tg_id, error=exc):
+                _ERROR_LOGGER.warning(
+                    "daily vibe question delivery failed error_type=%s",
+                    type(exc).__name__,
+                )
+
+
+async def _notify_vibe_result(
+    bot,
+    user,
+    other_user,
+    question,
+    my_choice,
+    other_choice,
+    matched,
+    percent,
+    matched_count,
+    asked,
+):
+    if (
+        not user.telegram_id
+        or getattr(user, "is_blocked", False)
+        or is_known_blocked_recipient(user.telegram_id)
+    ):
+        return
+    language = normalize_language(getattr(user, "language", ""))
+    if matched:
+        text = s(
+            language,
+            "vibe_result_matched",
+            name=esc(other_user.name),
+            question=esc(question),
+            choice=esc(my_choice),
+            percent=percent if percent is not None else 0,
+            matched=matched_count,
+            asked=asked,
         )
     else:
-        text = (
-            f"🎭 <b>Opposites Attract!</b>\n\n"
-            f"You and <b>{esc(other_user.name)}</b> chose differently!\n\n"
-            f"❓ {esc(question)}\n"
-            f"You: <b>{esc(my_choice)}</b>\n"
-            f"{esc(other_user.name)}: <b>{esc(other_choice)}</b>\n\n"
-            f"Different vibes, same spark! 💕"
+        text = s(
+            language,
+            "vibe_result_different",
+            name=esc(other_user.name),
+            question=esc(question),
+            your_choice=esc(my_choice),
+            their_choice=esc(other_choice),
+            percent=percent if percent is not None else 0,
+            matched=matched_count,
+            asked=asked,
         )
     try:
-        await bot.send_message(chat_id=user.telegram_id, text=text + compat_text, parse_mode="HTML")
-    except Exception as e:
-        print(f"[VIBE] result notify failed: {type(e).__name__}")
+        await bot.send_message(
+            chat_id=user.telegram_id,
+            text=text,
+            parse_mode="HTML",
+        )
+    except Exception as exc:
+        if not remember_if_forbidden(user.telegram_id, error=exc):
+            _ERROR_LOGGER.warning(
+                "daily vibe result delivery failed error_type=%s",
+                type(exc).__name__,
+            )
 
 
 # ── Mystery Mode ──────────────────────────────────────────────────────────────

@@ -10,6 +10,10 @@ from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     MessageHandler, filters, ContextTypes,
 )
+from telegram_delivery import (
+    is_known_blocked_recipient,
+    remember_if_forbidden,
+)
 
 ADMIN_BOT_TOKEN = os.getenv("ADMIN_BOT_TOKEN", "")
 ADMIN_TG_ID = os.getenv("ADMIN_TG_ID", "").strip()
@@ -434,14 +438,22 @@ async def cmd_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             finally:
                 db.close()
 
-            try:
-                await bot.send_message(chat_id=tg_id, text=msg)
-                sent += 1
-                outcome = "sent"
-            except Exception as exc:
+            if is_known_blocked_recipient(tg_id):
                 failed += 1
                 outcome = "failed"
-                print(f"[ADMIN BOT] broadcast send failed for {tg_id}: {type(exc).__name__}")
+            else:
+                try:
+                    await bot.send_message(chat_id=tg_id, text=msg)
+                    sent += 1
+                    outcome = "sent"
+                except Exception as exc:
+                    failed += 1
+                    outcome = "failed"
+                    if not remember_if_forbidden(tg_id, error=exc):
+                        _ERROR_LOGGER.error(
+                            "broadcast delivery failed error_type=%s",
+                            type(exc).__name__,
+                        )
 
             db = _get_db()
             try:
@@ -990,16 +1002,25 @@ async def _notify_user(bot, db, user_id: int, string_key: str):
     from strings import get as s
     from telegram import Bot
     main_bot_token = os.getenv("TELEGRAM_BOTS_KEY", "").strip().strip("'\"")
-    row = db.execute("SELECT telegram_id, language FROM users WHERE id=?", (user_id,)).fetchone()
+    row = db.execute(
+        "SELECT telegram_id, language, is_blocked FROM users WHERE id=?",
+        (user_id,),
+    ).fetchone()
     if not row or not row[0]:
         return
-    tg_id, lang = row
+    tg_id, lang, is_blocked = row
+    if is_blocked or is_known_blocked_recipient(tg_id):
+        return
     lang = lang or "en"
     try:
         notify_bot = Bot(token=main_bot_token) if main_bot_token else bot
         await notify_bot.send_message(chat_id=tg_id, text=s(lang, string_key), parse_mode="HTML")
     except Exception as e:
-        print(f"[ADMIN BOT] notify failed: {type(e).__name__}")
+        if not remember_if_forbidden(tg_id, error=e):
+            _ERROR_LOGGER.error(
+                "admin user notification failed error_type=%s",
+                type(e).__name__,
+            )
 
 
 async def _send_remind(tg_id: str, text: str, parse_mode: str = "HTML") -> bool:
@@ -1010,6 +1031,8 @@ async def _send_remind(tg_id: str, text: str, parse_mode: str = "HTML") -> bool:
     messages sent from ctx.bot are silently blocked by Telegram.
     """
     from telegram import Bot
+    if is_known_blocked_recipient(tg_id):
+        return False
     main_bot_token = os.getenv("TELEGRAM_BOTS_KEY", "").strip().strip("'\"")
     if not main_bot_token:
         return False
@@ -1017,7 +1040,11 @@ async def _send_remind(tg_id: str, text: str, parse_mode: str = "HTML") -> bool:
         await Bot(token=main_bot_token).send_message(chat_id=tg_id, text=text, parse_mode=parse_mode)
         return True
     except Exception as e:
-        print(f"[ADMIN BOT] remind send failed to {tg_id}: {type(e).__name__}")
+        if not remember_if_forbidden(tg_id, error=e):
+            _ERROR_LOGGER.error(
+                "admin reminder delivery failed error_type=%s",
+                type(e).__name__,
+            )
         return False
 
 

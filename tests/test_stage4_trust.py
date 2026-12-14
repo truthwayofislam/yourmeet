@@ -206,6 +206,43 @@ class Stage4TrustTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.store.pending_outbox_count(), 0)
 
+    def test_explicit_reporter_misuse_penalizes_reporter_not_partner(self):
+        result = self.store.apply_chat_feedback(
+            2,
+            1,
+            8,
+            "awkward",
+            "reporter_misuse",
+            "feedback-misuse",
+        )
+
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["score"], 49)
+        self.assertEqual(result["delta"], -1)
+        self.assertEqual(self.store.get_trust_breakdown(1)["score"], 49)
+        self.assertEqual(self.store.get_trust_breakdown(2)["score"], 50)
+        with sqlite3.connect(self.store.path) as connection:
+            row = connection.execute(
+                """SELECT user_id,reason,delta FROM trust_score_events
+                   WHERE event_id='feedback-misuse'"""
+            ).fetchone()
+        self.assertEqual(row, (1, "chat_feedback_misuse", -1))
+
+    def test_unclear_awkward_feedback_is_recorded_without_score_penalty(self):
+        result = self.store.apply_chat_feedback(
+            2,
+            1,
+            8,
+            "awkward",
+            "mutual_or_unclear",
+            "feedback-unclear",
+        )
+
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["score"], 50)
+        self.assertEqual(result["delta"], 0)
+        self.assertEqual(self.store.get_trust_breakdown(2)["awkward_count"], 1)
+
     async def test_recent_context_is_limited_and_ai_payload_contains_only_signal_and_context(self):
         for index in range(6):
             message = "x" * 400 if index == 5 else f"message {index}"
@@ -251,7 +288,7 @@ class Stage4TrustTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent["feedback_signal"], "grateful")
         self.assertEqual(sent["recent_messages"], context)
 
-    async def test_external_chat_evaluator_is_rejected(self):
+    async def test_external_chat_evaluator_is_not_called_without_provider_config(self):
         with (
             patch.object(
                 chat,
@@ -262,7 +299,7 @@ class Stage4TrustTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await chat._evaluate_chat_feedback("awkward", [])
 
-        self.assertEqual(result, "neutral")
+        self.assertEqual(result, "mutual_or_unclear")
         client.assert_not_called()
 
     async def test_feedback_requires_active_session_member_before_ai_or_score_write(self):

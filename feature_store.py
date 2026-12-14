@@ -53,6 +53,57 @@ CREATE TABLE IF NOT EXISTS profile_vibe_answers (
     PRIMARY KEY (user_id, question_id, version)
 );
 
+CREATE TABLE IF NOT EXISTS daily_vibe_questions (
+    utc_date TEXT NOT NULL,
+    concept_id TEXT NOT NULL,
+    language TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    content_language TEXT NOT NULL DEFAULT 'en',
+    question TEXT NOT NULL,
+    option_a TEXT NOT NULL,
+    option_b TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (utc_date, concept_id, language, version)
+);
+
+CREATE TABLE IF NOT EXISTS daily_match_vibe_answers (
+    match_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    utc_date TEXT NOT NULL,
+    concept_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    answer_key TEXT NOT NULL,
+    language TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (match_id, user_id, utc_date, concept_id)
+);
+
+CREATE TABLE IF NOT EXISTS daily_vibe_profile_answers (
+    user_id INTEGER NOT NULL,
+    concept_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    answer_key TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, concept_id)
+);
+
+CREATE TABLE IF NOT EXISTS daily_vibe_comparisons (
+    match_id INTEGER NOT NULL,
+    utc_date TEXT NOT NULL,
+    concept_id TEXT NOT NULL,
+    matched INTEGER NOT NULL CHECK (matched IN (0, 1)),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (match_id, utc_date, concept_id)
+);
+
+CREATE TABLE IF NOT EXISTS daily_vibe_scores (
+    match_id INTEGER PRIMARY KEY,
+    asked INTEGER NOT NULL DEFAULT 0,
+    matched INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS candidate_cache (
     user_id INTEGER NOT NULL,
     rank INTEGER NOT NULL,
@@ -132,6 +183,12 @@ CREATE INDEX IF NOT EXISTS idx_interaction_target_time
     ON interaction_events (target_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_profile_vibe_answers_user_question
     ON profile_vibe_answers (user_id, question_id);
+CREATE INDEX IF NOT EXISTS idx_daily_vibe_questions_expiry
+    ON daily_vibe_questions (utc_date);
+CREATE INDEX IF NOT EXISTS idx_daily_vibe_answers_user_slot
+    ON daily_vibe_profile_answers (user_id, concept_id);
+CREATE INDEX IF NOT EXISTS idx_daily_match_vibe_answers_pair
+    ON daily_match_vibe_answers (match_id, utc_date, concept_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_candidate_cache_user_rank
     ON candidate_cache (user_id, rank);
 CREATE INDEX IF NOT EXISTS idx_candidate_cache_expiry
@@ -253,7 +310,7 @@ class FeatureStore:
                 """CREATE INDEX IF NOT EXISTS idx_trust_events_actor_session
                    ON trust_score_events (actor_id, session_id, created_at)"""
             )
-            connection.execute("PRAGMA user_version=2")
+            connection.execute("PRAGMA user_version=3")
             connection.commit()
         self._initialized = True
         self._checkpoint()
@@ -321,7 +378,13 @@ class FeatureStore:
     def prune_expired_caches(self, force=False):
         self._ensure_initialized()
         if not force and self.footprint_bytes() < self.prune_threshold_bytes:
-            return {"candidate_cache": 0, "compatibility_cache": 0}
+            return {
+                "candidate_cache": 0,
+                "compatibility_cache": 0,
+                "daily_vibe_questions": 0,
+                "daily_match_vibe_answers": 0,
+                "daily_vibe_comparisons": 0,
+            }
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             candidates = connection.execute(
@@ -330,17 +393,47 @@ class FeatureStore:
             compatibility = connection.execute(
                 "DELETE FROM compatibility_cache WHERE expires_at<=datetime('now')"
             ).rowcount
+            vibe_questions = connection.execute(
+                """DELETE FROM daily_vibe_questions
+                   WHERE utc_date<date('now','-30 days')"""
+            ).rowcount
+            vibe_answers = connection.execute(
+                """DELETE FROM daily_match_vibe_answers
+                   WHERE utc_date<date('now','-30 days')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM outbox o
+                       WHERE o.event_id='daily-vibe:'||match_id||':'||user_id
+                         ||':'||utc_date||':'||concept_id
+                         AND o.status='pending'
+                     )"""
+            ).rowcount
+            vibe_comparisons = connection.execute(
+                """DELETE FROM daily_vibe_comparisons
+                   WHERE utc_date<date('now','-30 days')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM outbox o
+                       WHERE o.event_id LIKE 'daily-vibe:'||match_id||':%:'
+                         ||utc_date||':'||concept_id
+                         AND o.status='pending'
+                     )"""
+            ).rowcount
             connection.commit()
         self._checkpoint()
         removed = {
             "candidate_cache": max(0, candidates),
             "compatibility_cache": max(0, compatibility),
+            "daily_vibe_questions": max(0, vibe_questions),
+            "daily_match_vibe_answers": max(0, vibe_answers),
+            "daily_vibe_comparisons": max(0, vibe_comparisons),
         }
         if sum(removed.values()):
             _OPERATIONS_LOGGER.info(
-                "expired feature caches pruned candidates=%d compatibility=%d",
+                "expired feature caches pruned candidates=%d compatibility=%d daily_vibe_questions=%d daily_vibe_answers=%d daily_vibe_comparisons=%d",
                 removed["candidate_cache"],
                 removed["compatibility_cache"],
+                removed["daily_vibe_questions"],
+                removed["daily_match_vibe_answers"],
+                removed["daily_vibe_comparisons"],
             )
         return removed
 
@@ -647,6 +740,295 @@ class FeatureStore:
             for question_id, version, answer_key, tags_json in rows
         }
 
+    def get_daily_vibe_question(self, utc_date, concept_id, language, version):
+        self._ensure_initialized()
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT category,content_language,question,option_a,option_b
+                   FROM daily_vibe_questions
+                   WHERE utc_date=? AND concept_id=? AND language=? AND version=?""",
+                (str(utc_date), str(concept_id), str(language), int(version)),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "date": str(utc_date),
+            "concept_id": str(concept_id),
+            "requested_language": str(language),
+            "version": int(version),
+            "category": row[0],
+            "language": row[1],
+            "content_language": row[1],
+            "question": row[2],
+            "option_a": row[3],
+            "option_b": row[4],
+        }
+
+    def cache_daily_vibe_question(self, question):
+        self._ensure_initialized()
+        required = (
+            "utc_date", "concept_id", "language", "version", "category",
+            "question", "option_a", "option_b",
+        )
+        if not isinstance(question, dict) or any(
+            key not in question for key in required
+        ):
+            raise ValueError("A complete localized vibe question is required.")
+        requested_language = str(
+            question.get("requested_language", question["language"])
+        )
+        content_language = str(
+            question.get("content_language", question["language"])
+        )
+        values = (
+            str(question["utc_date"]),
+            str(question["concept_id"]),
+            requested_language,
+            int(question["version"]),
+            str(question["category"]),
+            content_language,
+            str(question["question"]).strip(),
+            str(question["option_a"]).strip(),
+            str(question["option_b"]).strip(),
+        )
+        if (
+            len(values[1]) > 80
+            or len(values[2]) > 16
+            or len(values[4]) > 64
+            or len(values[5]) > 16
+            or any(not value or len(value) > 500 for value in values[6:])
+        ):
+            raise ValueError("Localized vibe question fields are invalid.")
+        estimated = sum(
+            len(str(value).encode("utf-8")) for value in values
+        ) + 16384
+
+        def persist(connection):
+            connection.execute(
+                """INSERT OR IGNORE INTO daily_vibe_questions
+                   (utc_date,concept_id,language,version,category,content_language,
+                    question,option_a,option_b,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (*values, _utc_timestamp()),
+            )
+            return connection.execute(
+                """SELECT category,content_language,question,option_a,option_b
+                   FROM daily_vibe_questions
+                   WHERE utc_date=? AND concept_id=? AND language=? AND version=?""",
+                values[:4],
+            ).fetchone()
+
+        row = self._write(estimated, persist)
+        return {
+            "date": values[0],
+            "concept_id": values[1],
+            "requested_language": values[2],
+            "version": values[3],
+            "category": row[0],
+            "language": row[1],
+            "content_language": row[1],
+            "question": row[2],
+            "option_a": row[3],
+            "option_b": row[4],
+        }
+
+    def get_daily_vibe_profile_answers(self, user_id):
+        self._ensure_initialized()
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT concept_id,version,answer_key,tags_json
+                   FROM daily_vibe_profile_answers WHERE user_id=?""",
+                (int(user_id),),
+            ).fetchall()
+        return {
+            f"daily:{concept_id}": {
+                "version": version,
+                "answer_key": answer_key,
+                "tags": json.loads(tags_json),
+            }
+            for concept_id, version, answer_key, tags_json in rows
+        }
+
+    def get_daily_match_vibe_answer(
+        self, match_id, user_id, utc_date, concept_id
+    ):
+        self._ensure_initialized()
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT answer_key,language FROM daily_match_vibe_answers
+                   WHERE match_id=? AND user_id=? AND utc_date=? AND concept_id=?""",
+                (
+                    int(match_id), int(user_id), str(utc_date), str(concept_id),
+                ),
+            ).fetchone()
+        if not row:
+            return None
+        return {"answer_key": row[0], "language": row[1]}
+
+    def get_daily_vibe_score(self, match_id):
+        self._ensure_initialized()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT asked,matched FROM daily_vibe_scores WHERE match_id=?",
+                (int(match_id),),
+            ).fetchone()
+        return tuple(row) if row else None
+
+    def seed_daily_vibe_score(self, match_id, asked, matched):
+        self._ensure_initialized()
+        match_id = int(match_id)
+        asked = max(0, int(asked))
+        matched = min(asked, max(0, int(matched)))
+
+        def persist(connection):
+            connection.execute(
+                """INSERT OR IGNORE INTO daily_vibe_scores
+                   (match_id,asked,matched) VALUES (?,?,?)""",
+                (match_id, asked, matched),
+            )
+
+        self._write(8192, persist)
+
+    def record_daily_match_vibe_answer(
+        self,
+        user_id,
+        partner_id,
+        match_id,
+        utc_date,
+        concept_id,
+        version,
+        answer_key,
+        tags,
+        language,
+        event_id,
+    ):
+        self._ensure_initialized()
+        _validate_event_id(event_id)
+        user_id, partner_id, match_id = (
+            int(user_id), int(partner_id), int(match_id)
+        )
+        utc_date, concept_id = str(utc_date), str(concept_id)
+        language, answer_key = str(language), str(answer_key)
+        version = int(version)
+        tags_json = _canonical_json(sorted(set(tags)))
+        if (
+            user_id <= 0 or partner_id <= 0 or user_id == partner_id
+            or match_id <= 0 or not concept_id or len(concept_id) > 80
+            or not answer_key or len(answer_key) > 80 or len(language) > 16
+            or version < 1
+        ):
+            raise ValueError("Daily vibe answer fields are invalid.")
+        payload_json = _canonical_json({
+            "user_id": user_id,
+            "match_id": match_id,
+            "utc_date": utc_date,
+            "concept_id": concept_id,
+            "version": version,
+            "answer_key": answer_key,
+            "tags": json.loads(tags_json),
+            "language": language,
+        })
+        entity_id = f"{user_id}:{match_id}:{utc_date}:{concept_id}"
+        estimated = len(payload_json.encode("utf-8")) + len(tags_json) + 32768
+
+        def persist(connection):
+            existing = connection.execute(
+                """SELECT answer_key,language FROM daily_match_vibe_answers
+                   WHERE match_id=? AND user_id=? AND utc_date=? AND concept_id=?""",
+                (match_id, user_id, utc_date, concept_id),
+            ).fetchone()
+            if existing:
+                return {
+                    "already_answered": True,
+                    "answer_key": existing[0],
+                    "language": existing[1],
+                }
+            event = connection.execute(
+                "SELECT entity_type,entity_id,payload_json FROM outbox WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+            expected = ("daily_vibe.answer", entity_id, payload_json)
+            if event and event != expected:
+                raise OutboxConflictError(
+                    "The event_id already identifies a different daily vibe answer."
+                )
+            now = _utc_timestamp()
+            connection.execute(
+                """INSERT INTO daily_match_vibe_answers
+                   (match_id,user_id,utc_date,concept_id,version,answer_key,
+                    language,created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    match_id, user_id, utc_date, concept_id, version,
+                    answer_key, language, now,
+                ),
+            )
+            connection.execute(
+                """INSERT INTO daily_vibe_profile_answers
+                   (user_id,concept_id,version,answer_key,tags_json,updated_at)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(user_id,concept_id) DO UPDATE SET
+                     version=excluded.version,answer_key=excluded.answer_key,
+                     tags_json=excluded.tags_json,updated_at=excluded.updated_at""",
+                (user_id, concept_id, version, answer_key, tags_json, now),
+            )
+            if not event:
+                connection.execute(
+                    """INSERT INTO outbox
+                       (event_id,entity_type,entity_id,payload_json,status,created_at)
+                       VALUES (?,?,?,?,'pending',?)""",
+                    (event_id, *expected, now),
+                )
+            partner = connection.execute(
+                """SELECT answer_key FROM daily_match_vibe_answers
+                   WHERE match_id=? AND user_id=? AND utc_date=? AND concept_id=?""",
+                (match_id, partner_id, utc_date, concept_id),
+            ).fetchone()
+            connection.execute(
+                """DELETE FROM candidate_cache
+                   WHERE user_id=? OR candidate_id=?""",
+                (user_id, user_id),
+            )
+            connection.execute(
+                """DELETE FROM compatibility_cache
+                   WHERE user_low_id=? OR user_high_id=?""",
+                (user_id, user_id),
+            )
+            if not partner:
+                return {"already_answered": False, "waiting": True}
+
+            matched = int(answer_key == partner[0])
+            comparison = connection.execute(
+                """INSERT OR IGNORE INTO daily_vibe_comparisons
+                   (match_id,utc_date,concept_id,matched,created_at)
+                   VALUES (?,?,?,?,?)""",
+                (match_id, utc_date, concept_id, matched, now),
+            )
+            if comparison.rowcount:
+                connection.execute(
+                    """INSERT INTO daily_vibe_scores (match_id,asked,matched)
+                       VALUES (?,1,?)
+                       ON CONFLICT(match_id) DO UPDATE SET
+                         asked=asked+1,matched=matched+excluded.matched""",
+                    (match_id, matched),
+                )
+            score = connection.execute(
+                "SELECT asked,matched FROM daily_vibe_scores WHERE match_id=?",
+                (match_id,),
+            ).fetchone()
+            return {
+                "already_answered": False,
+                "waiting": False,
+                "matched": bool(matched),
+                "partner_answer_key": partner[0],
+                "asked": score[0],
+                "matched_count": score[1],
+            }
+
+        result = self._write(estimated, persist)
+        _OPERATIONS_LOGGER.info("daily match vibe answer saved")
+        return result
+
     def apply_chat_feedback(
         self, target_id, actor_id, session_id, feedback_type, evaluation, event_id
     ):
@@ -659,17 +1041,47 @@ class FeatureStore:
             raise ValueError("Valid distinct users and a chat session are required.")
         if feedback_type not in {"awkward", "grateful"}:
             raise ValueError("Unsupported chat feedback signal.")
-        if evaluation not in {"supportive", "neutral", "concerning"}:
+        if evaluation not in {
+            "supportive",
+            "neutral",
+            "concerning",
+            "partner_contributed",
+            "reporter_misuse",
+            "mutual_or_unclear",
+        }:
             raise ValueError("Unsupported chat feedback evaluation.")
+        if feedback_type != "awkward" and evaluation in {
+            "partner_contributed",
+            "reporter_misuse",
+            "mutual_or_unclear",
+        }:
+            raise ValueError(
+                "Attribution evaluations are only valid for awkward feedback."
+            )
 
-        base_delta = 1 if feedback_type == "grateful" else -1
+        score_subject_id = (
+            actor_id
+            if feedback_type == "awkward" and evaluation == "reporter_misuse"
+            else target_id
+        )
         if feedback_type == "grateful" and evaluation == "supportive":
             requested_delta = 2
-        elif feedback_type == "awkward" and evaluation == "concerning":
+        elif feedback_type == "grateful" and evaluation == "neutral":
+            requested_delta = 1
+        elif feedback_type == "awkward" and evaluation in {
+            "concerning",
+            "partner_contributed",
+        }:
             requested_delta = -2
+        elif evaluation == "reporter_misuse":
+            requested_delta = -1
         else:
-            requested_delta = base_delta
-        reason = f"chat_{feedback_type}"
+            requested_delta = 0
+        reason = (
+            "chat_feedback_misuse"
+            if evaluation == "reporter_misuse"
+            else f"chat_{feedback_type}"
+        )
 
         def persist(connection):
             existing = connection.execute(
@@ -678,7 +1090,11 @@ class FeatureStore:
                 (event_id,),
             ).fetchone()
             expected = (
-                target_id, actor_id, session_id, feedback_type, evaluation,
+                score_subject_id,
+                actor_id,
+                session_id,
+                feedback_type,
+                evaluation,
             )
             if existing:
                 if existing != expected:
@@ -688,7 +1104,7 @@ class FeatureStore:
                 current = connection.execute(
                     """SELECT score,reachability_adjustment FROM trust_scores
                        WHERE user_id=?""",
-                    (target_id,),
+                    (score_subject_id,),
                 ).fetchone()
                 return {
                     "status": "duplicate",
@@ -718,12 +1134,12 @@ class FeatureStore:
                 """INSERT OR IGNORE INTO trust_scores
                    (user_id,score,reachability_adjustment,updated_at)
                    VALUES (?,50,0,?)""",
-                (target_id, _utc_timestamp()),
+                (score_subject_id, _utc_timestamp()),
             )
             current_score, current_reachability = connection.execute(
                 """SELECT score,reachability_adjustment FROM trust_scores
                    WHERE user_id=?""",
-                (target_id,),
+                (score_subject_id,),
             ).fetchone()
             updated_score = max(0, min(100, current_score + requested_delta))
             applied_delta = updated_score - current_score
@@ -738,7 +1154,7 @@ class FeatureStore:
                 """UPDATE trust_scores
                    SET score=?,reachability_adjustment=?,updated_at=?
                    WHERE user_id=?""",
-                (updated_score, updated_reachability, now, target_id),
+                (updated_score, updated_reachability, now, score_subject_id),
             )
             connection.execute(
                 """INSERT INTO trust_score_events
@@ -746,7 +1162,7 @@ class FeatureStore:
                     feedback_type,evaluation,score_after,created_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    event_id, target_id, applied_delta, reason, actor_id,
+                    event_id, score_subject_id, applied_delta, reason, actor_id,
                     session_id, feedback_type, evaluation, updated_score, now,
                 ),
             )
@@ -755,10 +1171,12 @@ class FeatureStore:
                    WHERE user_id IN (
                        SELECT user_id FROM candidate_cache WHERE candidate_id=?
                    )""",
-                (target_id,),
+                (score_subject_id,),
             )
             payload_json = _canonical_json({
-                "user_id": target_id,
+                "user_id": score_subject_id,
+                "score_subject_id": score_subject_id,
+                "reported_target_id": target_id,
                 "actor_id": actor_id,
                 "session_id": session_id,
                 "feedback_type": feedback_type,
@@ -771,7 +1189,7 @@ class FeatureStore:
                 """INSERT INTO outbox
                    (event_id,entity_type,entity_id,payload_json,status,created_at)
                    VALUES (?,'trust_score.update',?,?,'pending',?)""",
-                (event_id, str(target_id), payload_json, now),
+                (event_id, str(score_subject_id), payload_json, now),
             )
             return {
                 "status": "applied",

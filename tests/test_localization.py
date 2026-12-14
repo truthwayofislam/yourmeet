@@ -54,6 +54,7 @@ class LocalizationTests(unittest.IsolatedAsyncioTestCase):
                 for key in (
                     "chat_feedback_awkward",
                     "chat_feedback_grateful",
+                    "chat_feedback_ai_notice",
                     "chat_feedback_saved",
                     "chat_feedback_cooldown",
                     "chat_feedback_rate_limited",
@@ -72,6 +73,35 @@ class LocalizationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("{score}", summary)
                 self.assertNotIn("{grateful}", summary)
                 self.assertNotIn("{awkward}", summary)
+
+    def test_daily_vibe_result_strings_are_localized_and_formatted(self):
+        for language in STRINGS:
+            with self.subTest(language=language):
+                matched = get(
+                    language,
+                    "vibe_result_matched",
+                    name="Alex",
+                    question="Question",
+                    choice="Option",
+                    percent=75,
+                    matched=3,
+                    asked=4,
+                )
+                different = get(
+                    language,
+                    "vibe_result_different",
+                    name="Alex",
+                    question="Question",
+                    your_choice="Option A",
+                    their_choice="Option B",
+                    percent=50,
+                    matched=2,
+                    asked=4,
+                )
+                self.assertIn("Question", matched)
+                self.assertIn("Question", different)
+                self.assertNotIn("{name}", matched)
+                self.assertNotIn("{your_choice}", different)
 
     async def test_onboarding_language_is_saved_before_terms_are_accepted(self):
         connection = sqlite3.connect(":memory:")
