@@ -4,13 +4,47 @@ import secrets
 import sqlite3
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("SECRET_KEY", secrets.token_hex(32))
 
+import database
 from database import USER_COLS
 from routers import profiles
 from swipe_quota import install_quota_triggers, utc_day
+
+
+class TransactionalConnection:
+    def __init__(
+        self, connection, fail_begin=False, fail_alter=False, fail_sql=None
+    ):
+        self.connection = connection
+        self.fail_begin = fail_begin
+        self.fail_alter = fail_alter
+        self.fail_sql = fail_sql
+
+    def execute(self, *args, **kwargs):
+        if self.fail_sql and self.fail_sql in args[0]:
+            raise sqlite3.OperationalError("disk I/O failure")
+        if self.fail_alter and args[0].startswith(
+            "ALTER TABLE users ADD COLUMN mystery_until"
+        ):
+            raise sqlite3.OperationalError("disk I/O failure")
+        return self.connection.execute(*args, **kwargs)
+
+    def begin(self):
+        if self.fail_begin:
+            raise RuntimeError("private database detail")
+        self.connection.execute("BEGIN IMMEDIATE")
+
+    def commit(self):
+        self.connection.commit()
+
+    def rollback(self):
+        self.connection.rollback()
+
+    def close(self):
+        self.connection.close()
 
 
 class SocialEndpointTests(unittest.IsolatedAsyncioTestCase):
@@ -52,6 +86,13 @@ class SocialEndpointTests(unittest.IsolatedAsyncioTestCase):
                 id INTEGER PRIMARY KEY,
                 viewer_id INTEGER NOT NULL,
                 viewed_id INTEGER NOT NULL
+            );
+            CREATE TABLE reports (
+                id INTEGER PRIMARY KEY,
+                reporter_id INTEGER NOT NULL,
+                reported_id INTEGER NOT NULL,
+                reason TEXT,
+                UNIQUE(reporter_id, reported_id)
             );
             INSERT INTO matches VALUES (10, 1, 2);
             INSERT INTO chat_sessions VALUES (20, 1, 2, 1);
@@ -178,6 +219,145 @@ class SocialEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.body)["photos"], [])
+
+    async def test_invalid_filters_do_not_overwrite_saved_values(self):
+        self.db.execute(
+            "UPDATE users SET min_age=25,max_age=35,max_distance=50 WHERE id=1"
+        )
+        self.db.commit()
+        with patch.object(profiles.ratelimit, "allow", return_value=True):
+            invalid_age = await profiles.set_filters(
+                SimpleNamespace(json=AsyncMock(return_value={
+                    "min_age": 0, "max_age": 17, "max_distance": 10,
+                })),
+                self.db,
+                self.user,
+            )
+            malformed = await profiles.set_filters(
+                SimpleNamespace(json=AsyncMock(side_effect=ValueError("invalid"))),
+                self.db,
+                self.user,
+            )
+
+        self.assertEqual(invalid_age.status_code, 422)
+        self.assertEqual(malformed.status_code, 400)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT min_age,max_age,max_distance FROM users WHERE id=1"
+            ).fetchone(),
+            ("25", "35", "50"),
+        )
+
+    async def test_report_is_idempotent_and_database_failure_is_not_success_shaped(self):
+        request = SimpleNamespace(
+            json=AsyncMock(return_value={"reason": "spam"})
+        )
+        with (
+            patch.object(profiles.ratelimit, "allow", return_value=True),
+            patch.object(profiles, "log_audit"),
+        ):
+            first = await profiles.report_user(
+                2, request, TransactionalConnection(self.db), self.user
+            )
+            duplicate = await profiles.report_user(
+                2, request, TransactionalConnection(self.db), self.user
+            )
+            failed = await profiles.report_user(
+                2,
+                request,
+                TransactionalConnection(self.db, fail_begin=True),
+                self.user,
+            )
+
+        self.assertEqual(json.loads(first.body), {"ok": True, "duplicate": False})
+        self.assertEqual(json.loads(duplicate.body), {"ok": True, "duplicate": True})
+        self.assertEqual(failed.status_code, 503)
+        self.assertNotIn(b"private database detail", failed.body)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT COUNT(*) FROM reports WHERE reporter_id=1 AND reported_id=2"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_database_migration_deduplicates_legacy_reports_and_enforces_uniqueness(self):
+        connection = sqlite3.connect(":memory:")
+        connection.execute(
+            """CREATE TABLE reports (
+                id INTEGER PRIMARY KEY,
+                reporter_id INTEGER NOT NULL,
+                reported_id INTEGER NOT NULL,
+                reason TEXT,
+                created_at TEXT DEFAULT (datetime('now'))
+            )"""
+        )
+        connection.execute(
+            """CREATE TABLE skips (
+                user_id INTEGER NOT NULL,
+                skipped_id INTEGER NOT NULL,
+                skip_event_id TEXT DEFAULT '',
+                created_at TEXT DEFAULT (datetime('now')),
+                PRIMARY KEY (user_id, skipped_id)
+            )"""
+        )
+        connection.executemany(
+            "INSERT INTO reports (reporter_id,reported_id,reason) VALUES (1,2,?)",
+            [("spam",), ("harassment",)],
+        )
+        connection.executemany(
+            "INSERT INTO skips (user_id,skipped_id,skip_event_id) VALUES (?,?,?)",
+            [(1, 2, "duplicate-event"), (1, 3, "duplicate-event")],
+        )
+        connection.commit()
+        wrapper = TransactionalConnection(connection)
+        with patch.object(database, "get_conn", return_value=wrapper):
+            database.init_db()
+
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM reports WHERE reporter_id=1 AND reported_id=2"
+            ).fetchone()[0],
+            1,
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO reports (reporter_id,reported_id) VALUES (1,2)"
+            )
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(DISTINCT skip_event_id) FROM skips"
+            ).fetchone()[0],
+            2,
+        )
+        connection.close()
+
+    def test_database_migration_failure_does_not_continue_with_partial_schema(self):
+        connection = sqlite3.connect(":memory:")
+        wrapper = TransactionalConnection(connection, fail_alter=True)
+        with patch.object(database, "get_conn", return_value=wrapper):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Database schema migration could not be completed",
+            ):
+                database.init_db()
+        connection.close()
+
+    def test_database_initialization_and_idempotency_index_failures_abort_startup(self):
+        for fail_sql in (
+            "CREATE TABLE IF NOT EXISTS users",
+            "idx_likes_unique",
+            "idx_pending_rewind_event",
+        ):
+            with self.subTest(fail_sql=fail_sql):
+                connection = sqlite3.connect(":memory:")
+                wrapper = TransactionalConnection(
+                    connection,
+                    fail_sql=fail_sql,
+                )
+                with patch.object(database, "get_conn", return_value=wrapper):
+                    with self.assertRaises(RuntimeError):
+                        database.init_db()
+                connection.close()
 
     async def test_web_skip_uses_shared_quota_and_duplicate_is_free(self):
         user = SimpleNamespace(id=2, telegram_id="tg-2", is_premium=False)

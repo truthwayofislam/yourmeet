@@ -79,6 +79,36 @@ def candidate_accepts_age(age: object, min_age: object, max_age: object) -> bool
     )
 
 
+def parse_discovery_filters(
+    min_age: object, max_age: object, max_distance: object
+) -> tuple[int, int, int]:
+    def parse(value, name, maximum):
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a whole number.")
+        if isinstance(value, int):
+            parsed = value
+        elif (
+            isinstance(value, str)
+            and value.strip().isascii()
+            and value.strip().isdigit()
+        ):
+            parsed = int(value.strip())
+        else:
+            raise ValueError(f"{name} must be a whole number.")
+        if not 0 <= parsed <= maximum:
+            raise ValueError(f"{name} must be between 0 and {maximum}.")
+        if name in {"min_age", "max_age"} and parsed != 0 and parsed < 18:
+            raise ValueError(f"{name} must be 0 (any) or at least 18.")
+        return parsed
+
+    minimum = parse(min_age, "min_age", 100)
+    maximum = parse(max_age, "max_age", 100)
+    distance = parse(max_distance, "max_distance", 500)
+    if minimum and maximum and minimum > maximum:
+        raise ValueError("min_age cannot be greater than max_age.")
+    return minimum, maximum, distance
+
+
 def interest_overlap_count(first: object, second: object) -> int:
     def values(value):
         if isinstance(value, str):

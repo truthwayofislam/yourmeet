@@ -163,6 +163,28 @@ class DiscoveryFeedTests(unittest.TestCase):
             datetime.utcnow() - timedelta(minutes=5),
         )
 
+    def test_feed_never_returns_underage_profiles_from_legacy_filters(self):
+        self.add_user(7, "Underage", 17, "woman", '["man"]')
+        self.db.execute("UPDATE users SET max_age=17 WHERE id=1")
+        current = row_to_user(
+            self.db.execute(
+                f"SELECT {', '.join(USER_COLS)} FROM users WHERE id=1"
+            ).fetchone()
+        )
+
+        self.assertEqual(_get_feed(self.db, current), [])
+
+    def test_feed_database_errors_are_not_reported_as_an_empty_feed(self):
+        self.db.execute("DROP TABLE likes")
+        current = row_to_user(
+            self.db.execute(
+                f"SELECT {', '.join(USER_COLS)} FROM users WHERE id=1"
+            ).fetchone()
+        )
+
+        with self.assertRaises(sqlite3.OperationalError):
+            _get_feed(self.db, current)
+
 
 if __name__ == "__main__":
     unittest.main()

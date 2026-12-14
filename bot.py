@@ -18,6 +18,7 @@ from matching import (
     discovery_rank,
     interest_overlap_count,
     is_compatible,
+    parse_discovery_filters,
     parse_preferences,
 )
 from product import APP_NAME, TERMS_VERSION
@@ -1638,6 +1639,11 @@ async def cb_like(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     matched = await _do_like(user, target_id, is_super=False)
+    if matched is None:
+        await query.message.reply_text(
+            "Couldn't save your like. Please try again."
+        )
+        return
     # Re-fetch user so daily_swipes count is fresh for next profile
     user = _get_user(tg_id)
     if matched:
@@ -1668,6 +1674,11 @@ async def cb_superlike(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await query.answer("⭐ Super Liked!")
     target_id = int(query.data.split(":")[1])
     matched = await _do_like(user, target_id, is_super=True)
+    if matched is None:
+        await query.message.reply_text(
+            "Couldn't save your Super Like. Please try again."
+        )
+        return
     # Re-fetch user so super_likes_left count is fresh for next profile
     user = _get_user(tg_id)
     if matched:
@@ -1697,15 +1708,30 @@ _REPORT_LABELS = {
 }
 
 
+def _parse_report_target(raw: str) -> int | None:
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 19:
+        return None
+    try:
+        target_id = int(raw)
+    except ValueError:
+        return None
+    return target_id if 0 < target_id <= 9_223_372_036_854_775_807 else None
+
+
 async def cb_report(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """⚠️ Report button on a browse card — show the reason picker."""
     query = update.callback_query
-    await query.answer()
-    target_id = int(query.data.split(":")[1])
+    parts = (query.data or "").split(":")
+    target_id = _parse_report_target(parts[1]) if len(parts) == 2 else None
+    if target_id is None:
+        await query.answer("Invalid report request.", show_alert=True)
+        return
     tg_id = str(update.effective_user.id)
     user = _get_user(tg_id)
-    if not user or target_id == user.id:
+    if not user or target_id <= 0 or target_id == user.id:
+        await query.answer("This profile is unavailable.", show_alert=True)
         return
+    await query.answer()
     rlang = getattr(user, "language", "en") or "en"
     labels = {r: s(rlang, f"reason_{r}") for r in REPORT_REASONS}
     keyboard = InlineKeyboardMarkup([
@@ -1722,11 +1748,11 @@ async def cb_report(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cb_report_reason(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Reason picked — save report, auto-ban at 3+, ping the admin bot."""
     query = update.callback_query
-    parts = query.data.split(":")
-    if len(parts) != 3:
-        await query.answer()
+    parts = (query.data or "").split(":")
+    target_id = _parse_report_target(parts[1]) if len(parts) == 3 else None
+    if target_id is None:
+        await query.answer("Invalid report request.", show_alert=True)
         return
-    target_id = int(parts[1])
     reason = parts[2]
     if reason not in REPORT_REASONS:
         await query.answer()
@@ -1734,7 +1760,7 @@ async def cb_report_reason(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     tg_id = str(update.effective_user.id)
     user = _get_user(tg_id)
     if not user or target_id == user.id:
-        await query.answer()
+        await query.answer("This profile is unavailable.", show_alert=True)
         return
     if not ratelimit.allow(f"report:{user.id}", 5, 60):
         await query.answer(s(getattr(user, "language", "en") or "en", "report_rate"), show_alert=True)
@@ -1742,31 +1768,59 @@ async def cb_report_reason(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     from database import get_conn, log_audit
     db = get_conn()
-    already = db.execute(
-        "SELECT id FROM reports WHERE reporter_id=? AND reported_id=?",
-        (user.id, target_id),
-    ).fetchone()
-    if already:
-        db.close()
-        await query.answer(s(getattr(user, "language", "en") or "en", "report_already"), show_alert=True)
-        return
-    db.execute(
-        "INSERT INTO reports (reporter_id, reported_id, reason) VALUES (?,?,?)",
-        (user.id, target_id, reason),
-    )
-    db.commit()
-    row = db.execute("SELECT COUNT(*) FROM reports WHERE reported_id=?", (target_id,)).fetchone()
-    count = row[0] if row else 0
-    flagged = False
-    if count >= 3:
-        # Hide from the feed and hand to admin review instead of an instant
-        # ban — three coordinated fake reports must not permanently ban an
-        # innocent user (brigading). Admin approves or bans via /user <id>.
-        db.execute("UPDATE users SET is_approved=0 WHERE id=?", (target_id,))
+    try:
+        if not db.execute("SELECT 1 FROM users WHERE id=?", (target_id,)).fetchone():
+            await query.answer("This profile is unavailable.", show_alert=True)
+            return
+        db.begin()
+        inserted = db.execute(
+            """INSERT OR IGNORE INTO reports (reporter_id, reported_id, reason)
+               VALUES (?,?,?) RETURNING id""",
+            (user.id, target_id, reason),
+        ).fetchone()
+        row = db.execute(
+            "SELECT COUNT(*) FROM reports WHERE reported_id=?", (target_id,)
+        ).fetchone()
+        count = row[0] if row else 0
+        flagged = count >= 3
+        if flagged:
+            # Hide for admin review; never ban based only on reports.
+            db.execute(
+                """UPDATE users SET is_approved=0
+                   WHERE id=? AND (
+                       SELECT COUNT(*) FROM reports WHERE reported_id=?
+                   ) >= 3""",
+                (target_id, target_id),
+            )
+        trow = db.execute(
+            "SELECT name FROM users WHERE id=?", (target_id,)
+        ).fetchone()
         db.commit()
-        flagged = True
-    trow = db.execute("SELECT name FROM users WHERE id=?", (target_id,)).fetchone()
-    db.close()
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception as rollback_exc:
+            _ERROR_LOGGER.error(
+                "Telegram report rollback failed error_type=%s",
+                type(rollback_exc).__name__,
+            )
+        _ERROR_LOGGER.error(
+            "Telegram report persistence failed error_type=%s",
+            type(exc).__name__,
+        )
+        await query.answer(
+            "Could not submit the report. Please try again.",
+            show_alert=True,
+        )
+        return
+    finally:
+        db.close()
+    if not inserted:
+        await query.answer(
+            s(getattr(user, "language", "en") or "en", "report_already"),
+            show_alert=True,
+        )
+        return
     log_audit(tg_id, "report_user", target_id, reason)
 
     await query.answer(s(getattr(user, "language", "en") or "en", "report_sent"))
@@ -1854,16 +1908,12 @@ async def _do_like(
     from swipe_quota import can_like, ensure_daily_quota
     db = get_conn()
 
-    # Serialize the like→match→chat sequence so concurrent requests cannot
-    # create duplicate likes / matches / chat sessions.
-    try:
-        db.begin()
-    except Exception:
-        pass
-
     local_usage_type = None
     local_usage_day = None
     try:
+        # Serialize the like→match→chat sequence so concurrent requests cannot
+        # create duplicate likes / matches / chat sessions.
+        db.begin()
         if not user.is_premium and not paid:
             if not can_like(db, user.id, is_super=is_super):
                 db.rollback()
@@ -1960,14 +2010,20 @@ async def _do_like(
                     ).fetchone()
                     match_id = match_row[0] if match_row else None
         db.commit()
-    except Exception as e:
+    except Exception as exc:
         try:
             db.rollback()
-        except Exception:
-            pass
-        print(f"[LIKE] transaction failed: {type(e).__name__}")
+        except Exception as rollback_exc:
+            _ERROR_LOGGER.error(
+                "like transaction rollback failed error_type=%s",
+                type(rollback_exc).__name__,
+            )
+        _ERROR_LOGGER.error(
+            "like transaction failed error_type=%s",
+            type(exc).__name__,
+        )
         db.close()
-        return False
+        return None
 
     cols = ", ".join(USER_COLS)
     target = row_to_user(db.execute(f"SELECT {cols} FROM users WHERE id=?", (target_id,)).fetchone())
@@ -2601,6 +2657,13 @@ async def _process_icebreaker_note(update: Update, ctx: ContextTypes.DEFAULT_TYP
     db.close()
 
     matched = await _do_like(user, target_id, is_super=True, paid=True, notify=False)
+    if matched is None:
+        sent = await update.message.reply_text(
+            "Your note is saved, but the Super Like could not be confirmed. "
+            "Send any message here later to retry; your Stars won't be charged again."
+        )
+        await _track_bot_message(ctx, sent.message_id)
+        return True
     try:
         await _send_liker_profile(
             ctx.bot, target.telegram_id, user, ctx=ctx, note=note
@@ -2899,12 +2962,21 @@ async def cmd_filters(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["last_keyboard_msg_id"] = sent.message_id
         await _track_bot_message(ctx, sent.message_id)
         return
+    if len(ctx.args) > 3:
+        await update.message.reply_text(
+            "Usage: /filters <min_age> <max_age> <max_distance_km>"
+        )
+        return
     try:
-        min_age = max(0, min(100, int(ctx.args[0])))
-        max_age = max(0, min(100, int(ctx.args[1]) if len(ctx.args) > 1 else 0))
-        max_distance = max(0, min(500, int(ctx.args[2]) if len(ctx.args) > 2 else 0))
-    except ValueError:
-        await update.message.reply_text("Usage: /filters <min_age> <max_age> <max_distance_km>")
+        min_age, max_age, max_distance = parse_discovery_filters(
+            ctx.args[0],
+            ctx.args[1] if len(ctx.args) > 1 else 0,
+            ctx.args[2] if len(ctx.args) > 2 else 0,
+        )
+    except ValueError as exc:
+        await update.message.reply_text(
+            f"{exc}\nUse 0 for any age/distance; age filters must be 18+."
+        )
         return
     from database import get_conn
     db = get_conn()
@@ -3179,20 +3251,35 @@ async def cb_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cb_filter(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Handle /filters quick-pick buttons (filter:min:max:km)."""
     query = update.callback_query
-    await query.answer()
-    parts = query.data.split(":")
-    if len(parts) != 4:
+    parts = (query.data or "").split(":")
+    if (
+        len(parts) != 4
+        or any(not part.isascii() or not part.isdigit() for part in parts[1:])
+    ):
+        await query.answer("Invalid filter selection.", show_alert=True)
         return
     _, min_age, max_age, max_distance = parts
+    try:
+        min_age_value, max_age_value, max_distance_value = (
+            parse_discovery_filters(min_age, max_age, max_distance)
+        )
+    except ValueError:
+        await query.answer(
+            "Invalid filters. Ages must be 18+; distance must be 0-500 km.",
+            show_alert=True,
+        )
+        return
     tg_id = str(update.effective_user.id)
     user = _get_user(tg_id)
     if not user:
+        await query.answer("Profile unavailable.", show_alert=True)
         return
+    await query.answer()
     from database import get_conn
     db = get_conn()
     db.execute(
         "UPDATE users SET min_age=?, max_age=?, max_distance=? WHERE id=?",
-        (int(min_age), int(max_age), int(max_distance), user.id),
+        (min_age_value, max_age_value, max_distance_value, user.id),
     )
     db.commit()
     db.close()
@@ -3200,9 +3287,9 @@ async def cb_filter(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_reply_markup(reply_markup=None)
     await query.message.reply_text(
         f"✅ Filters updated!\n\n"
-        f"Min age: {min_age or 'any'}\n"
-        f"Max age: {max_age or 'any'}\n"
-        f"Max distance: {max_distance or 'any'} km",
+        f"Min age: {min_age_value or 'any'}\n"
+        f"Max age: {max_age_value or 'any'}\n"
+        f"Max distance: {max_distance_value or 'any'} km",
         parse_mode="HTML",
         reply_markup=_main_keyboard(),
     )

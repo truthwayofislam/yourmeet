@@ -1,8 +1,9 @@
 import os
 import hmac
 import hashlib
+import logging
 import time
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from jose import jwt
 from database import get_db, row_to_user, USER_COLS
@@ -10,6 +11,7 @@ from matching import parse_preferences
 from product import TERMS_VERSION
 
 router = APIRouter()
+_ERROR_LOGGER = logging.getLogger("vibely.errors")
 
 SECRET = os.getenv("SECRET_KEY", "")
 if not SECRET:
@@ -73,8 +75,15 @@ async def get_current_user(request: Request, db=Depends(get_db)):
         if user and user.is_blocked:
             return None
         return user
-    except Exception:
-        return None
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "authenticated user lookup failed error_type=%s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="authentication_service_unavailable",
+        ) from exc
 
 
 @router.post("/api/auth/telegram")

@@ -708,6 +708,73 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
             ("note_ready", note),
         )
 
+    async def test_failed_like_transaction_is_not_treated_as_a_saved_like(self):
+        class FailingBeginDatabase:
+            def __init__(self):
+                self.executed = False
+
+            def begin(self):
+                raise RuntimeError("private database detail")
+
+            def execute(self, *_args, **_kwargs):
+                self.executed = True
+                raise AssertionError("query must not run without the transaction")
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        db = FailingBeginDatabase()
+        with patch("database.get_conn", return_value=db):
+            result = await bot._do_like(
+                SimpleNamespace(id=1, is_premium=True),
+                2,
+                is_super=False,
+            )
+
+        self.assertIsNone(result)
+        self.assertFalse(db.executed)
+
+    async def test_icebreaker_failure_keeps_note_ready_and_does_not_deliver(self):
+        self.db.execute(
+            "INSERT INTO users (id,telegram_id) VALUES (2,'200')"
+        )
+        self.db.execute(
+            "INSERT INTO star_purchases "
+            "(purchase_id,user_id,telegram_user_id,product,target_id,amount_stars,status,note) "
+            "VALUES ('purchase-1',1,'100','icebreaker',2,20,'note_ready','hello')"
+        )
+        self.db.commit()
+        message = SimpleNamespace(
+            reply_text=AsyncMock(return_value=SimpleNamespace(message_id=15))
+        )
+        update = SimpleNamespace(
+            message=message,
+            effective_user=SimpleNamespace(id=100),
+        )
+        ctx = SimpleNamespace(user_data={})
+        with (
+            patch.object(bot, "_get_user", return_value=SimpleNamespace(id=1)),
+            patch.object(bot, "_track_bot_message", new_callable=AsyncMock),
+            patch.object(bot, "_do_like", new_callable=AsyncMock, return_value=None),
+            patch.object(bot, "_send_liker_profile", new_callable=AsyncMock) as deliver,
+            patch("database.get_conn", return_value=self.db),
+            patch("database.USER_COLS", ["id"]),
+        ):
+            handled = await bot._process_icebreaker_note(update, ctx, "retry")
+
+        self.assertTrue(handled)
+        deliver.assert_not_awaited()
+        self.assertIn("Stars won't be charged again", message.reply_text.await_args.args[0])
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM star_purchases WHERE purchase_id='purchase-1'"
+            ).fetchone()[0],
+            "note_ready",
+        )
+
     async def test_unavailable_icebreaker_refund_is_claimed_before_api_and_not_retried(self):
         self.add_purchase("icebreaker", 20, target_id=2)
         self.db.execute(

@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import os
 from datetime import datetime, timedelta
@@ -14,12 +15,14 @@ from matching import (
     discovery_rank,
     interest_overlap_count,
     is_compatible,
+    parse_discovery_filters,
 )
 from product import TERMS_VERSION
 from routers.auth import get_current_user
 import ratelimit
 
 router = APIRouter()
+_ERROR_LOGGER = logging.getLogger("vibely.errors")
 
 _COLS = ", ".join(USER_COLS)
 
@@ -116,12 +119,12 @@ def _get_feed(db, user, limit=10):
         age_params = ()
         if min_age and max_age:
             age_sql = "AND age >= ? AND age <= ?"
-            age_params = (min_age, max_age)
+            age_params = (max(18, min_age), max_age)
         elif min_age:
             age_sql = "AND age >= ?"
-            age_params = (min_age,)
+            age_params = (max(18, min_age),)
         elif max_age:
-            age_sql = "AND age <= ?"
+            age_sql = "AND age >= 18 AND age <= ?"
             age_params = (max_age,)
 
         rows = db.execute(
@@ -202,9 +205,12 @@ def _get_feed(db, user, limit=10):
             ranked_profiles.append((rank, u))
         ranked_profiles.sort(key=lambda item: item[0])
         return [profile for _, profile in ranked_profiles[:limit]]
-    except Exception as e:
-        print(f"[FEED] error: {type(e).__name__}")
-        return []
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "feed generation failed error_type=%s",
+            type(exc).__name__,
+        )
+        raise
 
 
 @router.post("/skip/{target_id}")
@@ -573,16 +579,21 @@ async def set_filters(request: Request, db=Depends(get_db), current_user=Depends
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     try:
         body = await request.json()
-    except Exception:
-        body = {}
-    def _clamp_int(v, lo, hi):
-        try:
-            return max(lo, min(hi, int(v)))
-        except (TypeError, ValueError):
-            return 0
-    min_age = _clamp_int(body.get("min_age", 0), 0, 100)
-    max_age = _clamp_int(body.get("max_age", 0), 0, 100)
-    max_distance = _clamp_int(body.get("max_distance", 0), 0, 500)
+    except (ValueError, UnicodeDecodeError):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "invalid_filter_payload"}, status_code=422)
+    try:
+        min_age, max_age, max_distance = parse_discovery_filters(
+            body.get("min_age", 0),
+            body.get("max_age", 0),
+            body.get("max_distance", 0),
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            {"error": "invalid_filter_value", "detail": str(exc)},
+            status_code=422,
+        )
     db.execute("UPDATE users SET min_age=?, max_age=?, max_distance=? WHERE id=?", (min_age, max_age, max_distance, current_user.id))
     db.commit()
     try:
@@ -605,43 +616,62 @@ async def report_user(target_id: int, request: Request, db=Depends(get_db), curr
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if not ratelimit.allow(f"report:{current_user.id}", 5, 60):
         return JSONResponse({"error": "rate_limited"}, status_code=429)
+    if target_id <= 0 or target_id == current_user.id:
+        return JSONResponse({"error": "invalid_target"}, status_code=400)
     try:
         body = await request.json()
-    except Exception:
-        body = {}
+    except (ValueError, UnicodeDecodeError):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "invalid_report_payload"}, status_code=422)
     reason = body.get("reason", "inappropriate")
     valid_reasons = ["fake_profile", "spam", "underage", "harassment", "inappropriate", "other"]
-    if reason not in valid_reasons:
-        reason = "inappropriate"
-    already = db.execute(
-        "SELECT id FROM reports WHERE reporter_id=? AND reported_id=?", (current_user.id, target_id)
-    ).fetchone()
-    if not already:
-        try:
-            db.begin()
-        except Exception:
-            pass
-        try:
+    if not isinstance(reason, str) or reason not in valid_reasons:
+        return JSONResponse({"error": "invalid_report_reason"}, status_code=422)
+    if not db.execute("SELECT 1 FROM users WHERE id=?", (target_id,)).fetchone():
+        return JSONResponse({"error": "profile_unavailable"}, status_code=404)
+    try:
+        db.begin()
+        inserted = db.execute(
+            """INSERT OR IGNORE INTO reports (reporter_id, reported_id, reason)
+               VALUES (?,?,?) RETURNING id""",
+            (current_user.id, target_id, reason),
+        ).fetchone()
+        row = db.execute(
+            "SELECT COUNT(*) FROM reports WHERE reported_id=?", (target_id,)
+        ).fetchone()
+        count = row[0] if row else 0
+        if count >= 3:
+            # Keep reports reviewable without allowing a single signal to ban.
             db.execute(
-                "INSERT INTO reports (reporter_id, reported_id, reason) VALUES (?,?,?)",
-                (current_user.id, target_id, reason),
+                """UPDATE users SET is_approved=0
+                   WHERE id=? AND (
+                       SELECT COUNT(*) FROM reports WHERE reported_id=?
+                   ) >= 3""",
+                (target_id, target_id),
             )
-            db.commit()
-            # Count AFTER insert so the threshold check is atomic with the insert
-            row = db.execute(
-                "SELECT COUNT(*) FROM reports WHERE reported_id=?", (target_id,)
-            ).fetchone()
-            count = row[0] if row else 0
-            if count >= 3:
-                # Review queue, not an instant ban — coordinated fake reports
-                # must not permanently ban an innocent user (brigading).
-                db.execute("UPDATE users SET is_approved=0 WHERE id=?", (target_id,))
-                db.commit()
-            log_audit(str(getattr(current_user, "telegram_id", "")), "report_user", target_id, reason)
-        except Exception as e:
-            try:
-                db.rollback()
-            except Exception:
-                pass
-            print(f"[REPORT] failed: {type(e).__name__}")
-    return JSONResponse({"ok": True})
+        db.commit()
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception as rollback_exc:
+            _ERROR_LOGGER.error(
+                "report rollback failed error_type=%s",
+                type(rollback_exc).__name__,
+            )
+        _ERROR_LOGGER.error(
+            "report persistence failed error_type=%s",
+            type(exc).__name__,
+        )
+        return JSONResponse(
+            {"error": "report_submission_unavailable"},
+            status_code=503,
+        )
+    if inserted:
+        log_audit(
+            str(getattr(current_user, "telegram_id", "")),
+            "report_user",
+            target_id,
+            reason,
+        )
+    return JSONResponse({"ok": True, "duplicate": not bool(inserted)})

@@ -165,6 +165,73 @@ class LoggingConfigTests(unittest.TestCase):
                     logger.removeHandler(handler)
                     handler.close()
 
+    def test_database_begin_failure_is_logged_and_propagated(self):
+        class FailingConnection:
+            def execute(self, _sql):
+                raise sqlite3.OperationalError("sensitive transaction detail")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            configure_logging(
+                directory=tempdir,
+                total_cap_bytes=4096,
+                file_max_bytes=1024,
+                backup_count=1,
+            )
+            wrapper = database._ConnWrapper.__new__(database._ConnWrapper)
+            wrapper._use_turso = False
+            wrapper._local = FailingConnection()
+
+            with self.assertRaisesRegex(
+                RuntimeError, "Database transaction could not be started"
+            ):
+                wrapper.begin()
+
+            for logger in (get_operations_logger(), get_error_logger()):
+                for handler in list(logger.handlers):
+                    handler.flush()
+            error_log = Path(tempdir, "vibely-error.log").read_text()
+            self.assertIn("database transaction begin failed", error_log)
+            self.assertIn("OperationalError", error_log)
+            self.assertNotIn("sensitive transaction detail", error_log)
+            for logger in (get_operations_logger(), get_error_logger()):
+                for handler in list(logger.handlers):
+                    logger.removeHandler(handler)
+                    handler.close()
+
+    def test_database_rollback_and_close_failures_are_logged(self):
+        class FailingConnection:
+            def rollback(self):
+                raise sqlite3.OperationalError("sensitive rollback detail")
+
+            def close(self):
+                raise sqlite3.OperationalError("sensitive close detail")
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            configure_logging(
+                directory=tempdir,
+                total_cap_bytes=4096,
+                file_max_bytes=1024,
+                backup_count=1,
+            )
+            wrapper = database._ConnWrapper.__new__(database._ConnWrapper)
+            wrapper._use_turso = False
+            wrapper._local = FailingConnection()
+
+            wrapper.rollback()
+            wrapper.close()
+
+            for logger in (get_operations_logger(), get_error_logger()):
+                for handler in list(logger.handlers):
+                    handler.flush()
+            error_log = Path(tempdir, "vibely-error.log").read_text()
+            self.assertIn("database rollback failed", error_log)
+            self.assertIn("database close failed", error_log)
+            self.assertNotIn("sensitive", error_log)
+            for logger in (get_operations_logger(), get_error_logger()):
+                for handler in list(logger.handlers):
+                    logger.removeHandler(handler)
+                    handler.close()
+
     def test_total_cap_cannot_be_configured_above_1500_mb(self):
         with tempfile.TemporaryDirectory() as tempdir:
             with self.assertRaises(ValueError):

@@ -289,23 +289,35 @@ class _ConnWrapper:
         if not self._use_turso and self._local:
             try:
                 self._local.rollback()
-            except Exception:
-                pass
+            except Exception as exc:
+                _ERROR_LOGGER.error(
+                    "database rollback failed backend=local error_type=%s",
+                    type(exc).__name__,
+                )
 
     def begin(self):
         """Begin transaction — only for local SQLite, no-op for Turso (auto-commit)."""
         if not self._use_turso:
             try:
                 self._local.execute("BEGIN IMMEDIATE")
-            except Exception:
-                pass
+            except Exception as exc:
+                _ERROR_LOGGER.error(
+                    "database transaction begin failed backend=local error_type=%s",
+                    type(exc).__name__,
+                )
+                raise RuntimeError(
+                    "Database transaction could not be started."
+                ) from exc
 
     def close(self):
         if not self._use_turso and self._local:
             try:
                 self._local.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _ERROR_LOGGER.error(
+                    "database close failed backend=local error_type=%s",
+                    type(exc).__name__,
+                )
 
 
 def get_conn():
@@ -577,11 +589,34 @@ def init_db():
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_matches_unique ON matches(user1_id, user2_id)",
     ]
 
+    deferred_legacy_indexes = {
+        "idx_skips_event_id",
+        "idx_likes_unique",
+        "idx_matches_unique",
+    }
     for stmt in statements:
         try:
             conn.execute(stmt)
-        except Exception as e:
-            print(f"[DB] init statement skipped: {type(e).__name__}")
+        except Exception as exc:
+            deferred_index = next(
+                (name for name in deferred_legacy_indexes if name in stmt),
+                None,
+            )
+            if deferred_index:
+                _ERROR_LOGGER.warning(
+                    "database legacy index creation deferred index=%s error_type=%s",
+                    deferred_index,
+                    type(exc).__name__,
+                )
+                continue
+            _ERROR_LOGGER.critical(
+                "database initialization statement failed error_type=%s",
+                type(exc).__name__,
+            )
+            conn.close()
+            raise RuntimeError(
+                "Database schema initialization could not be completed."
+            ) from exc
 
     # Ensure UNIQUE constraints exist on tables that predate this code.
     # Inline UNIQUE in the DDL above is ignored by CREATE TABLE IF NOT EXISTS
@@ -604,13 +639,40 @@ def init_db():
         try:
             conn.execute(dedup_sql)
             conn.commit()
-        except Exception as e:
-            print(f"[DB] dedup skipped: {type(e).__name__}")
-        try:
             conn.execute(index_stmt)
             conn.commit()
-        except Exception as e:
-            print(f"[DB] index skipped: {type(e).__name__}")
+        except Exception as exc:
+            index_name = index_stmt.split("INDEX IF NOT EXISTS ", 1)[1].split()[0]
+            _ERROR_LOGGER.critical(
+                "database idempotency index unavailable index=%s error_type=%s",
+                index_name,
+                type(exc).__name__,
+            )
+            conn.close()
+            raise RuntimeError(
+                "Database idempotency constraint could not be initialized."
+            ) from exc
+
+    try:
+        conn.execute(
+            "DELETE FROM reports WHERE id NOT IN ("
+            "SELECT MIN(id) FROM reports GROUP BY reporter_id, reported_id)"
+        )
+        conn.commit()
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_unique "
+            "ON reports(reporter_id, reported_id)"
+        )
+        conn.commit()
+    except Exception as exc:
+        _ERROR_LOGGER.critical(
+            "report idempotency constraint unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        conn.close()
+        raise RuntimeError(
+            "Report idempotency constraint could not be initialized."
+        ) from exc
 
     for alter in [
         "ALTER TABLE users ADD COLUMN mystery_until TEXT DEFAULT ''",
@@ -650,8 +712,20 @@ def init_db():
     ]:
         try:
             conn.execute(alter)
-        except Exception:
-            pass  # column already exists
+        except Exception as exc:
+            if (
+                isinstance(exc, DuplicateError)
+                or "duplicate column name" in str(exc).lower()
+            ):
+                continue
+            _ERROR_LOGGER.critical(
+                "database schema migration failed operation=ALTER_TABLE error_type=%s",
+                type(exc).__name__,
+            )
+            conn.close()
+            raise RuntimeError(
+                "Database schema migration could not be completed."
+            ) from exc
 
     try:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_last_active ON users(last_active)")
@@ -692,7 +766,12 @@ def init_db():
         conn.execute(
             """UPDATE skips
                SET skip_event_id='legacy:' || user_id || ':' || skipped_id
-               WHERE COALESCE(skip_event_id,'')=''"""
+               WHERE COALESCE(skip_event_id,'')=''
+                  OR skip_event_id IN (
+                      SELECT skip_event_id FROM skips
+                      WHERE COALESCE(skip_event_id,'')<>''
+                      GROUP BY skip_event_id HAVING COUNT(*)>1
+                  )"""
         )
         conn.execute(
             "UPDATE skips SET created_at=datetime('now') WHERE COALESCE(created_at,'')=''"
@@ -711,8 +790,15 @@ def init_db():
                  AND target_event_id<>''"""
         )
         conn.commit()
-    except Exception as e:
-        print(f"[DB] swipe quota migration failed: {type(e).__name__}")
+    except Exception as exc:
+        _ERROR_LOGGER.critical(
+            "database swipe quota migration failed error_type=%s",
+            type(exc).__name__,
+        )
+        conn.close()
+        raise RuntimeError(
+            "Database swipe quota migration could not be completed."
+        ) from exc
 
     from swipe_quota import install_quota_triggers
     install_quota_triggers(conn)

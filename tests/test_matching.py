@@ -6,6 +6,7 @@ from matching import (
     interest_overlap_count,
     is_compatible,
     normalize_gender,
+    parse_discovery_filters,
     parse_preferences,
 )
 
@@ -46,6 +47,20 @@ class MatchingTests(unittest.TestCase):
         self.assertFalse(candidate_accepts_age(20, 25, 35))
         self.assertFalse(candidate_accepts_age(36, 25, 35))
         self.assertTrue(candidate_accepts_age(20, 0, 0))
+
+    def test_discovery_filters_reject_underage_and_malformed_values(self):
+        self.assertEqual(parse_discovery_filters("18", "35", "50"), (18, 35, 50))
+        self.assertEqual(parse_discovery_filters("0", 0, "0"), (0, 0, 0))
+        for values in (
+            (17, 0, 0),
+            (0, 17, 0),
+            (35, 25, 0),
+            (True, 0, 0),
+            ("25.5", 0, 0),
+            (0, 0, 501),
+        ):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                parse_discovery_filters(*values)
 
     def test_discovery_rank_preserves_priority_then_activity_then_interest(self):
         boosted_but_inactive = discovery_rank(0, 1, "", 0)

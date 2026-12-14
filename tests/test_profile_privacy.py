@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 os.environ.setdefault("SECRET_KEY", secrets.token_hex(32))
 
 import main
+from routers import auth
 from database import USER_COLS
 from fastapi import HTTPException
 from profile_privacy import (
@@ -204,6 +205,24 @@ class ProfilePrivacyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 404)
         client.assert_not_called()
+
+    async def test_auth_database_failure_is_a_sanitized_service_error(self):
+        class FailingDatabase:
+            def execute(self, *_args, **_kwargs):
+                raise RuntimeError("sensitive query parameters")
+
+        request = SimpleNamespace(
+            cookies={"token": auth.create_token(1)},
+            headers={},
+        )
+        with self.assertRaises(HTTPException) as raised:
+            await auth.get_current_user(request, FailingDatabase())
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(
+            raised.exception.detail,
+            "authentication_service_unavailable",
+        )
 
 
 if __name__ == "__main__":
