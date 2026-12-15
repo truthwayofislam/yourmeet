@@ -114,7 +114,16 @@ def _get_feed(db, user, limit=10):
             (user.id,),
         )
         db.commit()
-        relationships = get_discovery_relationships(db, user.id)
+        cached_profiles = (
+            get_cached_profiles(limit=1_000)
+            if getattr(db, "_use_turso", False)
+            else []
+        )
+        relationships = get_discovery_relationships(
+            db,
+            user.id,
+            [profile.get("id") for profile in cached_profiles],
+        )
         excluded = list(set(
             relationships["liked"]
             | relationships["skipped"]
@@ -141,7 +150,6 @@ def _get_feed(db, user, limit=10):
 
         rows = None
         if getattr(db, "_use_turso", False):
-            cached_profiles = get_cached_profiles(limit=1_000)
             if cached_profiles:
                 rows = cached_discovery_rows(
                     cached_profiles,

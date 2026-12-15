@@ -274,3 +274,69 @@ class ProfileCacheTests(unittest.TestCase):
         self.assertEqual([profile.id for profile in profiles], [2])
         self.assertFalse(any("FROM users" in query for query in remote.queries))
         self.assertTrue(any("FROM user_blocks" in query for query in remote.queries))
+
+    def test_web_feed_includes_cached_candidate_ids_when_loading_boosts(self):
+        from database import User
+        from routers.profiles import _get_feed
+
+        candidates = [
+            {
+                "id": candidate_id,
+                "name": f"Candidate {candidate_id}",
+                "age": 28,
+                "gender": "woman",
+                "interested_in": '["man"]',
+                "is_approved": 1,
+                "is_blocked": 0,
+                "is_rejected": 0,
+                "min_age": 18,
+                "max_age": 40,
+                "last_active": "2026-12-15 00:00:00",
+                "interests": "[]",
+            }
+            for candidate_id in (3, 2)
+        ]
+
+        class Store:
+            initialized = False
+
+        class FeedConnection:
+            _use_turso = True
+
+            def execute(self, _sql, _params=()):
+                return Result()
+
+            def commit(self):
+                pass
+
+        viewer = User({
+            "id": 1,
+            "age": 30,
+            "gender": "man",
+            "interested_in": '["woman"]',
+            "is_approved": 1,
+            "is_blocked": 0,
+            "is_rejected": 0,
+            "min_age": 0,
+            "max_age": 0,
+            "max_distance": 0,
+            "interests": "[]",
+        })
+        relationships = {
+            "liked": set(),
+            "skipped": set(),
+            "blocked": set(),
+            "blocked_me": set(),
+            "liked_me": set(),
+            "boosted": {2},
+        }
+        remote = FeedConnection()
+        with (
+            patch("routers.profiles.get_cached_profiles", return_value=candidates),
+            patch("routers.profiles.get_discovery_relationships", return_value=relationships) as get_relationships,
+            patch("feature_store.get_feature_store", return_value=Store()),
+        ):
+            profiles = _get_feed(remote, viewer)
+
+        get_relationships.assert_called_once_with(remote, 1, [3, 2])
+        self.assertEqual([profile.id for profile in profiles], [2, 3])
