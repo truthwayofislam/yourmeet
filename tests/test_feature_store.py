@@ -76,6 +76,7 @@ class FeatureStoreTests(unittest.TestCase):
                     "daily_vibe_comparisons",
                     "daily_vibe_scores",
                     "candidate_cache",
+                    "profile_cache",
                     "compatibility_cache",
                     "step_state",
                     "outbox",
@@ -98,6 +99,7 @@ class FeatureStoreTests(unittest.TestCase):
                     "idx_daily_match_vibe_answers_pair",
                     "idx_candidate_cache_user_rank",
                     "idx_candidate_cache_expiry",
+                    "idx_profile_cache_lru",
                     "idx_outbox_pending_time",
                     "idx_trust_score_events_user_time",
                     "idx_trust_events_actor_session",
@@ -309,6 +311,55 @@ class FeatureStoreTests(unittest.TestCase):
         self.assertEqual(self.store.invalidate_interaction(1, 11), 2)
         self.assertEqual(self.store.get_candidate_cache(1, "vibe-v1"), [])
         self.assertEqual(self.store.get_candidate_cache(11, "vibe-v1"), [{"id": 12}])
+
+    def test_profile_cache_ttl_allowlist_and_lru_row_cap(self):
+        profile = {
+            "id": 1,
+            "name": "Cached profile",
+            "age": 28,
+            "is_approved": 1,
+            "telegram_id": "must-not-be-cached",
+            "setup_data": "must-not-be-cached",
+            "social_handle": "must-not-be-cached",
+        }
+        self.store.cache_profiles([profile])
+        cached = self.store.get_profile_cache(1)
+        self.assertEqual(cached["name"], "Cached profile")
+        self.assertIn("cached_at", cached)
+        self.assertNotIn("telegram_id", cached)
+        self.assertNotIn("setup_data", cached)
+        self.assertNotIn("social_handle", cached)
+
+        with sqlite3.connect(self.store.path) as connection:
+            connection.execute(
+                "UPDATE profile_cache SET cached_at='2000-01-01 00:00:00' WHERE user_id=1"
+            )
+        self.assertIsNone(self.store.get_profile_cache(1, ttl_seconds=1200))
+
+        self.store.cache_profiles([{"id": 1, "name": "Oldest"}], max_rows=2)
+        with sqlite3.connect(self.store.path) as connection:
+            connection.execute(
+                """UPDATE profile_cache SET last_accessed_at='2000-01-01 00:00:00'
+                   WHERE user_id=1"""
+            )
+        self.store.cache_profiles(
+            [{"id": user_id, "name": f"User {user_id}"} for user_id in (2, 3)],
+            max_rows=2,
+        )
+        with sqlite3.connect(self.store.path) as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM profile_cache").fetchone()[0],
+                2,
+            )
+        self.assertIsNone(self.store.get_profile_cache(1))
+
+    def test_profile_cache_rejects_oversize_or_invalid_profile_data(self):
+        with self.assertRaises(ValueError):
+            self.store.cache_profiles([{"id": 0}])
+        with self.assertRaises(ValueError):
+            self.store.cache_profiles([{"id": 1, "name": object()}])
+        with self.assertRaises(ValueError):
+            self.store.cache_profiles([{"id": 1}], max_rows=10_001)
 
     def test_versioned_vibe_answers_are_atomic_idempotent_and_invalidate_scores(self):
         self.store.seed_profile_vibe_questions([
@@ -538,6 +589,7 @@ class FeatureStoreTests(unittest.TestCase):
             removed,
             {
                 "candidate_cache": 1,
+                "profile_cache": 0,
                 "compatibility_cache": 1,
                 "daily_vibe_questions": 1,
                 "daily_match_vibe_answers": 1,

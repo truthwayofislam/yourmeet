@@ -71,7 +71,9 @@ async def lifespan(app: FastAPI):
     init_db()
     try:
         from feature_store import get_feature_store
-        get_feature_store().initialize()
+        store = get_feature_store()
+        store.initialize()
+        store.invalidate_profile_cache()
         _FEATURE_STORE_READY = True
         await _sync_feature_outbox()
     except Exception as exc:

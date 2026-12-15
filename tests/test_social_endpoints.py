@@ -359,6 +359,56 @@ class SocialEndpointTests(unittest.IsolatedAsyncioTestCase):
                         database.init_db()
                 connection.close()
 
+    def test_legacy_profile_normalization_failure_aborts_initialization(self):
+        connection = sqlite3.connect(":memory:")
+        wrapper = TransactionalConnection(
+            connection,
+            fail_sql="SET gender=CASE",
+        )
+        with patch.object(database, "get_conn", return_value=wrapper):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Legacy profile normalization could not be completed",
+            ):
+                database.init_db()
+
+    def test_legacy_vibe_dates_are_backfilled_or_quarantined_validly(self):
+        connection = sqlite3.connect(":memory:")
+        connection.execute(
+            """CREATE TABLE vibe_answers (
+                id INTEGER PRIMARY KEY,
+                match_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                answer TEXT NOT NULL,
+                created_at TEXT
+            )"""
+        )
+        connection.executemany(
+            """INSERT INTO vibe_answers (match_id,user_id,answer,created_at)
+               VALUES (?,?,?,?)""",
+            [
+                (1, 1, "a", "2025-02-03 12:00:00"),
+                (2, 2, "b", "not-a-date"),
+            ],
+        )
+        with patch.object(database, "get_conn", return_value=connection):
+            database.init_db()
+
+        self.assertEqual(
+            connection.execute(
+                "SELECT date FROM vibe_answers ORDER BY id"
+            ).fetchall(),
+            [("2025-02-03",), ("1970-01-01",)],
+        )
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM vibe_answers "
+                "WHERE date IS NULL OR date='' OR date(date) IS NULL"
+            ).fetchone()[0],
+            0,
+        )
+        connection.close()
+
     async def test_web_skip_uses_shared_quota_and_duplicate_is_free(self):
         user = SimpleNamespace(id=2, telegram_id="tg-2", is_premium=False)
         with patch.object(profiles.ratelimit, "allow", return_value=True):

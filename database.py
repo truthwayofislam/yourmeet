@@ -2,6 +2,7 @@ import os
 import time
 import asyncio
 import concurrent.futures as _cf
+import re
 import httpx
 from logging_config import get_error_logger, get_operations_logger
 
@@ -12,6 +13,16 @@ _OPERATIONS_LOGGER = get_operations_logger()
 TURSO_URL = os.getenv("TURSO_DATABASE_URL", "")
 TURSO_TOKEN = os.getenv("TURSO_DATABASE_KEY", "")
 LOCAL_DB_PATH = os.getenv("LOCAL_DB_PATH", "yourmeet.db")
+PROFILE_CACHE_TTL_SECONDS = 1_200
+PROFILE_CACHE_STALE_TTL_SECONDS = 1_800
+_PROFILE_CACHE_READS_ENABLED = True
+_PROFILE_CACHE_FIELDS = frozenset({
+    "age", "gender", "gender_self_description", "interested_in", "name",
+    "bio", "city", "lat", "lng", "photo", "interests", "is_approved",
+    "is_verified", "is_rejected", "is_blocked", "mystery_until", "min_age",
+    "max_age", "max_distance", "dating_intent", "last_active",
+    "boosted_until",
+})
 
 # ── DNS last-known-good cache (Botkeep's shared containers sometimes lose
 # DNS entirely — "[Errno -3] Temporary failure in name resolution"). The
@@ -91,6 +102,10 @@ class DuplicateError(Exception):
     pass
 
 
+class DatabaseUnavailableError(ValueError):
+    """A transient remote database failure that may permit stale-cache fallback."""
+
+
 class _TursoResult:
     def __init__(self, rows, last_insert_rowid=0):
         self._rows = rows
@@ -113,6 +128,79 @@ class _LocalResult:
 
     def fetchall(self):
         return self._cursor.fetchall()
+
+
+def _invalidate_profile_cache_after_write(sql, params):
+    global _PROFILE_CACHE_READS_ENABLED
+    statement = sql.lstrip()
+    user_update = re.match(
+        r"UPDATE\s+[`\"\[]?users[`\"\]]?\s+SET\s+(.+?)(?:\s+WHERE\s+|$)",
+        statement,
+        re.IGNORECASE | re.DOTALL,
+    )
+    user_delete = re.match(
+        r"DELETE\s+FROM\s+[`\"\[]?users[`\"\]]?",
+        statement,
+        re.IGNORECASE,
+    )
+    user_insert = re.match(
+        r"(?:INSERT|REPLACE)\s+(?:OR\s+\w+\s+)?INTO\s+[`\"\[]?users[`\"\]]?",
+        statement,
+        re.IGNORECASE,
+    )
+    block_write = re.match(
+        r"(?:INSERT|REPLACE|UPDATE|DELETE)\b.*?\buser_blocks\b",
+        statement,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not (user_update or user_delete or user_insert or block_write):
+        return
+
+    try:
+        from feature_store import get_feature_store
+        store = get_feature_store()
+        if not store.initialized:
+            return
+
+        if user_update:
+            assigned_columns = {
+                name.lower()
+                for name in re.findall(
+                    r"(?:^|,)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=",
+                    user_update.group(1),
+                )
+            }
+            if not assigned_columns.intersection(_PROFILE_CACHE_FIELDS):
+                return
+
+        if block_write:
+            blocker_id = int(params[0]) if len(params) > 0 else None
+            blocked_id = int(params[1]) if len(params) > 1 else None
+            if blocker_id and blocked_id:
+                store.invalidate_profile_cache(blocker_id)
+                store.invalidate_profile_cache(blocked_id)
+                store.invalidate_interaction(blocker_id, blocked_id)
+            else:
+                store.invalidate_profile_cache()
+            return
+
+        if user_insert:
+            store.invalidate_profile_cache()
+            return
+
+        id_match = re.search(r"\bWHERE\s+id\s*=\s*\?", statement, re.IGNORECASE)
+        if id_match:
+            parameter_index = statement[:id_match.end()].count("?") - 1
+            if 0 <= parameter_index < len(params):
+                store.invalidate_profile_cache(int(params[parameter_index]))
+                return
+        store.invalidate_profile_cache()
+    except Exception as exc:
+        _PROFILE_CACHE_READS_ENABLED = False
+        _ERROR_LOGGER.error(
+            "profile cache invalidation failed; cache reads disabled error_type=%s",
+            type(exc).__name__,
+        )
 
 
 class _ConnWrapper:
@@ -139,6 +227,7 @@ class _ConnWrapper:
         operation = self._operation_name(sql)
         if not self._use_turso:
             try:
+                _invalidate_profile_cache_after_write(sql, params)
                 result = _LocalResult(self._local.execute(sql, params))
                 _OPERATIONS_LOGGER.info(
                     "database operation=%s backend=local", operation
@@ -167,6 +256,7 @@ class _ConnWrapper:
         payload = {
             "requests": [{"type": "execute", "stmt": {"sql": sql, "args": args}}]
         }
+        _invalidate_profile_cache_after_write(sql, params)
         # Transient Turso/network failures are common on shared hosting:
         #   - httpx.ConnectError (DNS refused/lost) : request NEVER sent →
         #     retry-safe for reads AND writes.
@@ -241,7 +331,9 @@ class _ConnWrapper:
                         "Turso connection failed after retries (%s)",
                         type(e).__name__,
                     )
-                    raise ValueError("Database error. Please try again.")
+                    raise DatabaseUnavailableError(
+                        "Database error. Please try again."
+                    ) from e
                 time.sleep(1.5 * attempt)
             except httpx.ConnectTimeout as e:
                 # TLS/TCP handshake never completed — the request was never
@@ -252,7 +344,9 @@ class _ConnWrapper:
                         "Turso connection timed out after retries (%s)",
                         type(e).__name__,
                     )
-                    raise ValueError("Database error. Please try again.")
+                    raise DatabaseUnavailableError(
+                        "Database error. Please try again."
+                    ) from e
                 time.sleep(1.5 * attempt)
             except httpx.TimeoutException as e:
                 if not is_read or attempt >= 3:
@@ -261,7 +355,9 @@ class _ConnWrapper:
                         operation,
                         type(e).__name__,
                     )
-                    raise ValueError("Database error. Please try again.")
+                    raise DatabaseUnavailableError(
+                        "Database error. Please try again."
+                    ) from e
                 time.sleep(1.5 * attempt)
             except _FUTURE_TIMEOUT as e:
                 # The worker thread hung past its guard — treat as transient,
@@ -270,7 +366,9 @@ class _ConnWrapper:
                     _ERROR_LOGGER.error(
                         "Turso request worker timed out operation=%s", operation
                     )
-                    raise ValueError("Database error. Please try again.")
+                    raise DatabaseUnavailableError(
+                        "Database error. Please try again."
+                    ) from e
                 time.sleep(1.5)
             except httpx.HTTPError as e:
                 _ERROR_LOGGER.error(
@@ -278,7 +376,13 @@ class _ConnWrapper:
                     operation,
                     type(e).__name__,
                 )
-                raise ValueError("Database error. Please try again.")
+                status_code = getattr(getattr(e, "response", None), "status_code", 0)
+                error = (
+                    DatabaseUnavailableError
+                    if status_code == 429 or status_code >= 500 or status_code == 0
+                    else ValueError
+                )
+                raise error("Database error. Please try again.") from e
 
     def commit(self):
         # Turso HTTP API is auto-commit — no-op
@@ -730,7 +834,10 @@ def init_db():
     try:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_users_last_active ON users(last_active)")
     except Exception as e:
-        print(f"[DB] last_active index creation failed: {type(e).__name__}")
+        _ERROR_LOGGER.warning(
+            "database index creation deferred index=idx_users_last_active error_type=%s",
+            type(e).__name__,
+        )
 
     try:
         conn.execute(
@@ -750,8 +857,16 @@ def init_db():
                WHERE interested_in IN ('male','female')"""
         )
         conn.commit()
-    except Exception as e:
-        print(f"[DB] dating-profile migration failed: {type(e).__name__}")
+    except Exception as exc:
+        conn.rollback()
+        _ERROR_LOGGER.critical(
+            "legacy profile normalization failed error_type=%s",
+            type(exc).__name__,
+        )
+        conn.close()
+        raise RuntimeError(
+            "Legacy profile normalization could not be completed."
+        ) from exc
 
     try:
         conn.execute(
@@ -803,13 +918,41 @@ def init_db():
     from swipe_quota import install_quota_triggers
     install_quota_triggers(conn)
 
-    # Backfill: old vibe answer rows had no date — stamp them from created_at
-    # so same-day comparisons work after the date column is introduced.
     try:
-        conn.execute("UPDATE vibe_answers SET date=substr(created_at,1,10) WHERE date='' OR date IS NULL")
+        unresolvable_dates = conn.execute(
+            """SELECT COUNT(*) FROM vibe_answers
+               WHERE date(date) IS NULL
+                 AND date(created_at) IS NULL"""
+        ).fetchone()[0]
+        conn.execute(
+            """UPDATE vibe_answers
+               SET date=COALESCE(date(date),date(created_at),'1970-01-01')
+               WHERE date IS NULL OR date='' OR date(date) IS NULL
+                  OR date<>date(date)"""
+        )
+        remaining_invalid = conn.execute(
+            """SELECT COUNT(*) FROM vibe_answers
+               WHERE date IS NULL OR date='' OR date(date) IS NULL
+                  OR date<>date(date)"""
+        ).fetchone()[0]
+        if remaining_invalid:
+            raise RuntimeError("Vibe answer dates remain invalid after backfill.")
         conn.commit()
-    except Exception as e:
-        print(f"[DB] vibe_answers date backfill skipped: {type(e).__name__}")
+        if unresolvable_dates:
+            _ERROR_LOGGER.warning(
+                "legacy vibe answer dates lacked usable timestamps; quarantined count=%d",
+                int(unresolvable_dates),
+            )
+    except Exception as exc:
+        conn.rollback()
+        _ERROR_LOGGER.critical(
+            "vibe answer date backfill failed error_type=%s",
+            type(exc).__name__,
+        )
+        conn.close()
+        raise RuntimeError(
+            "Vibe answer date backfill could not be completed."
+        ) from exc
 
     conn.commit()
 
@@ -852,6 +995,150 @@ def row_to_user(row):
     if not row:
         return None
     return User(dict(zip(USER_COLS, row)))
+
+
+def cache_remote_profiles(db, profiles):
+    if not getattr(db, "_use_turso", False):
+        return 0
+    try:
+        from feature_store import get_feature_store
+        store = get_feature_store()
+        if not store.initialized:
+            return 0
+        payloads = []
+        for profile in profiles:
+            data = profile._data if isinstance(profile, User) else profile
+            if not isinstance(data, dict):
+                continue
+            payloads.append({
+                "id": data.get("id"),
+                **{
+                    field: data[field]
+                    for field in _PROFILE_CACHE_FIELDS
+                    if field in data
+                },
+            })
+        return store.cache_profiles(payloads) if payloads else 0
+    except Exception as exc:
+        _ERROR_LOGGER.warning(
+            "remote profile cache write unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        return 0
+
+
+def get_discovery_relationships(db, user_id, candidate_ids=None):
+    sql = """SELECT 'liked' AS kind,to_user AS other_id
+           FROM likes WHERE from_user=?
+           UNION ALL
+           SELECT 'skipped',skipped_id FROM skips WHERE user_id=?
+           UNION ALL
+           SELECT 'blocked',blocked_id FROM user_blocks WHERE blocker_id=?
+           UNION ALL
+           SELECT 'blocked_me',blocker_id FROM user_blocks WHERE blocked_id=?
+           UNION ALL
+           SELECT 'liked_me',from_user FROM likes WHERE to_user=?"""
+    params = [int(user_id)] * 5
+    valid_candidate_ids = []
+    seen_candidate_ids = set()
+    for candidate_id in candidate_ids or ():
+        try:
+            candidate_id = int(candidate_id)
+        except (TypeError, ValueError):
+            continue
+        if candidate_id > 0 and candidate_id not in seen_candidate_ids:
+            valid_candidate_ids.append(candidate_id)
+            seen_candidate_ids.add(candidate_id)
+    if valid_candidate_ids:
+        candidate_ids = valid_candidate_ids[:1_000]
+        sql += (
+            " UNION ALL SELECT 'boosted',user_id FROM boost_grants"
+            " WHERE expires_at>datetime('now') AND user_id IN ("
+            + ",".join("?" for _ in candidate_ids)
+            + ")"
+        )
+        params.extend(candidate_ids)
+    rows = db.execute(sql, tuple(params)).fetchall()
+    relationships = {
+        "liked": set(),
+        "skipped": set(),
+        "blocked": set(),
+        "blocked_me": set(),
+        "liked_me": set(),
+        "boosted": set(),
+    }
+    for kind, other_id in rows:
+        if kind in relationships and other_id is not None:
+            relationships[kind].add(other_id)
+    return relationships
+
+
+def get_cached_profiles(ttl_seconds=PROFILE_CACHE_TTL_SECONDS, limit=10_000):
+    if not _PROFILE_CACHE_READS_ENABLED:
+        return []
+    try:
+        from feature_store import get_feature_store
+        store = get_feature_store()
+        if not store.initialized:
+            return []
+        return store.get_cached_profiles(ttl_seconds=ttl_seconds, limit=limit)
+    except Exception as exc:
+        _ERROR_LOGGER.warning(
+            "local profile cache read unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        return []
+
+
+def get_profile_by_id(db, user_id):
+    user_id = int(user_id)
+    if getattr(db, "_use_turso", False) and _PROFILE_CACHE_READS_ENABLED:
+        try:
+            from feature_store import get_feature_store
+            store = get_feature_store()
+            if store.initialized:
+                cached = store.get_profile_cache(
+                    user_id, ttl_seconds=PROFILE_CACHE_TTL_SECONDS
+                )
+                if cached:
+                    cached.pop("cached_at", None)
+                    return User(cached)
+        except Exception as exc:
+            _ERROR_LOGGER.warning(
+                "remote profile cache read unavailable error_type=%s",
+                type(exc).__name__,
+            )
+
+    try:
+        row = db.execute(
+            f"SELECT {USER_SELECT} FROM users WHERE id=?", (user_id,)
+        ).fetchone()
+    except DatabaseUnavailableError:
+        if getattr(db, "_use_turso", False) and _PROFILE_CACHE_READS_ENABLED:
+            try:
+                from feature_store import get_feature_store
+                store = get_feature_store()
+                if store.initialized:
+                    stale = store.get_profile_cache(
+                        user_id,
+                        ttl_seconds=PROFILE_CACHE_STALE_TTL_SECONDS,
+                    )
+                    if stale:
+                        stale.pop("cached_at", None)
+                        _ERROR_LOGGER.warning(
+                            "remote profile read unavailable; serving bounded stale cache"
+                        )
+                        return User(stale)
+            except Exception as exc:
+                _ERROR_LOGGER.error(
+                    "stale profile cache fallback failed error_type=%s",
+                    type(exc).__name__,
+                )
+        raise
+    profile = row_to_user(row)
+    if profile:
+        cache_remote_profiles(db, [profile])
+    return profile
 
 
 class User:

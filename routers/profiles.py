@@ -2,16 +2,26 @@ import json
 import logging
 import math
 import os
-from datetime import datetime, timedelta
 import httpx
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
-from database import get_db, row_to_user, USER_COLS, log_audit
+from database import (
+    DatabaseUnavailableError,
+    PROFILE_CACHE_STALE_TTL_SECONDS,
+    cache_remote_profiles,
+    get_cached_profiles,
+    get_discovery_relationships,
+    get_db,
+    row_to_user,
+    USER_COLS,
+    log_audit,
+)
 from profile_privacy import can_access_profile, can_view_profile_photo
 from matching import (
     GENDER_CODES,
     PREFERENCE_CODES,
     candidate_accepts_age,
+    cached_discovery_rows,
     discovery_rank,
     interest_overlap_count,
     is_compatible,
@@ -104,12 +114,14 @@ def _get_feed(db, user, limit=10):
             (user.id,),
         )
         db.commit()
-        liked = [r[0] for r in db.execute("SELECT to_user FROM likes WHERE from_user=?", (user.id,)).fetchall()]
-        skipped = [r[0] for r in db.execute("SELECT skipped_id FROM skips WHERE user_id=?", (user.id,)).fetchall()]
-        blocked = [r[0] for r in db.execute("SELECT blocked_id FROM user_blocks WHERE blocker_id=?", (user.id,)).fetchall()]
-        # Also hide profiles of users who blocked ME — they must not be swipable.
-        blocked_me = [r[0] for r in db.execute("SELECT blocker_id FROM user_blocks WHERE blocked_id=?", (user.id,)).fetchall()]
-        excluded = list(set(liked + skipped + blocked + blocked_me + [user.id]))
+        relationships = get_discovery_relationships(db, user.id)
+        excluded = list(set(
+            relationships["liked"]
+            | relationships["skipped"]
+            | relationships["blocked"]
+            | relationships["blocked_me"]
+            | {user.id}
+        ))
         placeholders = ",".join("?" * len(excluded))
         # Optional user filters
         min_age = getattr(user, "min_age", 0) or 0
@@ -127,28 +139,87 @@ def _get_feed(db, user, limit=10):
             age_sql = "AND age >= 18 AND age <= ?"
             age_params = (max_age,)
 
-        rows = db.execute(
-            f"""SELECT {_COLS},
-                       CASE
-                           WHEN boosted_until > datetime('now')
-                             OR id IN (
-                                 SELECT user_id FROM boost_grants
-                                 WHERE expires_at > datetime('now')
-                             )
-                           THEN 0
-                           WHEN id IN (SELECT from_user FROM likes WHERE to_user=?) THEN 1
-                           ELSE 2
-                       END AS discovery_priority,
-                       CASE WHEN last_active >= datetime('now','-72 hours')
-                            THEN 0 ELSE 1 END AS activity_bucket
-                FROM users
-                WHERE id NOT IN ({placeholders})
-                {age_sql}
-                AND is_blocked=0 AND is_rejected=0 AND is_approved=1
-                ORDER BY discovery_priority, activity_bucket, RANDOM()
-                """,
-            (user.id, *excluded, *age_params),
-        ).fetchall()
+        rows = None
+        if getattr(db, "_use_turso", False):
+            cached_profiles = get_cached_profiles(limit=1_000)
+            if cached_profiles:
+                rows = cached_discovery_rows(
+                    cached_profiles,
+                    USER_COLS,
+                    excluded,
+                    min_age,
+                    max_age,
+                    relationships["liked_me"],
+                    relationships["boosted"],
+                )
+                if not rows:
+                    rows = None
+
+        if rows is None:
+            try:
+                rows = db.execute(
+                    f"""SELECT {_COLS},
+                               CASE
+                                   WHEN boosted_until > datetime('now')
+                                     OR id IN (
+                                         SELECT user_id FROM boost_grants
+                                         WHERE expires_at > datetime('now')
+                                     )
+                                   THEN 0
+                                   WHEN id IN (SELECT from_user FROM likes WHERE to_user=?) THEN 1
+                                   ELSE 2
+                               END AS discovery_priority,
+                               CASE WHEN last_active >= datetime('now','-72 hours')
+                                    THEN 0 ELSE 1 END AS activity_bucket
+                        FROM users
+                        WHERE id NOT IN ({placeholders})
+                        {age_sql}
+                        AND is_blocked=0 AND is_rejected=0 AND is_approved=1
+                        ORDER BY discovery_priority, activity_bucket, RANDOM()
+                        """,
+                    (user.id, *excluded, *age_params),
+                ).fetchall()
+            except DatabaseUnavailableError:
+                stale_profiles = get_cached_profiles(
+                    ttl_seconds=PROFILE_CACHE_STALE_TTL_SECONDS,
+                    limit=1_000,
+                )
+                if not stale_profiles:
+                    raise
+                fallback_relationships = get_discovery_relationships(
+                    db,
+                    user.id,
+                    [profile.get("id") for profile in stale_profiles],
+                )
+                fallback_excluded = list(set(
+                    fallback_relationships["liked"]
+                    | fallback_relationships["skipped"]
+                    | fallback_relationships["blocked"]
+                    | fallback_relationships["blocked_me"]
+                    | {user.id}
+                ))
+                rows = cached_discovery_rows(
+                    stale_profiles,
+                    USER_COLS,
+                    fallback_excluded,
+                    min_age,
+                    max_age,
+                    fallback_relationships["liked_me"],
+                    fallback_relationships["boosted"],
+                )
+                if not rows:
+                    raise
+                _ERROR_LOGGER.warning(
+                    "remote feed unavailable; serving bounded stale profile cache"
+                )
+            else:
+                cache_remote_profiles(
+                    db,
+                    [
+                        row_to_user(row[:len(USER_COLS)])
+                        for row in rows[:100]
+                    ],
+                )
         trust_scores = {}
         if feature_store.initialized:
             try:

@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -12,6 +13,35 @@ LOCAL_DB_PRUNE_THRESHOLD_BYTES = 400_000_000
 LOCAL_DB_HEADROOM_BYTES = 5_000_000
 MAX_OUTBOX_BATCH_SIZE = 25
 MAX_EVENT_PAYLOAD_BYTES = 64_000
+MAX_CACHED_PROFILE_ROWS = 10_000
+MAX_CACHED_PROFILE_BYTES = 8_192
+PROFILE_CACHE_TTL_SECONDS = 1_200
+
+_PROFILE_CACHE_TEXT_LIMITS = {
+    "name": 120,
+    "gender": 40,
+    "gender_self_description": 120,
+    "interested_in": 512,
+    "bio": 1_000,
+    "city": 160,
+    "photo": 1_024,
+    "interests": 1_000,
+    "mystery_until": 32,
+    "boosted_until": 32,
+    "dating_intent": 40,
+    "last_active": 32,
+}
+_PROFILE_CACHE_INTEGER_FIELDS = {
+    "age",
+    "is_approved",
+    "is_verified",
+    "is_rejected",
+    "is_blocked",
+    "min_age",
+    "max_age",
+    "max_distance",
+}
+_PROFILE_CACHE_FLOAT_FIELDS = {"lat", "lng"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS daily_swipe_usage (
@@ -116,6 +146,13 @@ CREATE TABLE IF NOT EXISTS candidate_cache (
     UNIQUE (user_id, candidate_id)
 );
 
+CREATE TABLE IF NOT EXISTS profile_cache (
+    user_id INTEGER PRIMARY KEY,
+    profile_json TEXT NOT NULL,
+    cached_at TEXT NOT NULL DEFAULT (datetime('now')),
+    last_accessed_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS compatibility_cache (
     user_low_id INTEGER NOT NULL,
     user_high_id INTEGER NOT NULL,
@@ -193,6 +230,8 @@ CREATE INDEX IF NOT EXISTS idx_candidate_cache_user_rank
     ON candidate_cache (user_id, rank);
 CREATE INDEX IF NOT EXISTS idx_candidate_cache_expiry
     ON candidate_cache (expires_at);
+CREATE INDEX IF NOT EXISTS idx_profile_cache_lru
+    ON profile_cache (last_accessed_at, cached_at);
 CREATE INDEX IF NOT EXISTS idx_compatibility_cache_expiry
     ON compatibility_cache (expires_at);
 CREATE INDEX IF NOT EXISTS idx_step_state_user_status
@@ -244,6 +283,52 @@ def _validate_event_id(event_id):
     if not isinstance(event_id, str) or not event_id.strip() or len(event_id) > 200:
         raise ValueError("A stable event_id of 1-200 characters is required.")
     return event_id
+
+
+def _sanitize_cached_profile(profile):
+    if not isinstance(profile, dict):
+        raise ValueError("Cached profile must be an object.")
+    try:
+        user_id = int(profile["id"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Cached profile requires a valid id.") from exc
+    if user_id <= 0:
+        raise ValueError("Cached profile requires a positive id.")
+
+    sanitized = {"id": user_id}
+    for field, limit in _PROFILE_CACHE_TEXT_LIMITS.items():
+        value = profile.get(field, "")
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise ValueError(f"Cached profile field {field} must be text.")
+        sanitized[field] = value[:limit]
+    for field in _PROFILE_CACHE_INTEGER_FIELDS:
+        value = profile.get(field, 0)
+        if field in {"is_approved", "is_blocked", "is_rejected"} and value is None:
+            sanitized[field] = None
+            continue
+        try:
+            sanitized[field] = int(value or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Cached profile field {field} must be an integer.") from exc
+    for field in _PROFILE_CACHE_FLOAT_FIELDS:
+        value = profile.get(field, 0)
+        try:
+            number = float(value or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Cached profile field {field} must be numeric.") from exc
+        if not math.isfinite(number):
+            raise ValueError(f"Cached profile field {field} must be finite.")
+        if (field == "lat" and not -90 <= number <= 90) or (
+            field == "lng" and not -180 <= number <= 180
+        ):
+            raise ValueError(f"Cached profile field {field} is out of range.")
+        sanitized[field] = number
+    encoded = _canonical_json(sanitized)
+    if len(encoded.encode("utf-8")) > MAX_CACHED_PROFILE_BYTES:
+        raise ValueError("Cached profile exceeds the configured size limit.")
+    return user_id, encoded
 
 
 class FeatureStore:
@@ -380,6 +465,7 @@ class FeatureStore:
         if not force and self.footprint_bytes() < self.prune_threshold_bytes:
             return {
                 "candidate_cache": 0,
+                "profile_cache": 0,
                 "compatibility_cache": 0,
                 "daily_vibe_questions": 0,
                 "daily_match_vibe_answers": 0,
@@ -389,6 +475,10 @@ class FeatureStore:
             connection.execute("BEGIN IMMEDIATE")
             candidates = connection.execute(
                 "DELETE FROM candidate_cache WHERE expires_at<=datetime('now')"
+            ).rowcount
+            profiles = connection.execute(
+                """DELETE FROM profile_cache
+                   WHERE cached_at<=datetime('now','-24 hours')"""
             ).rowcount
             compatibility = connection.execute(
                 "DELETE FROM compatibility_cache WHERE expires_at<=datetime('now')"
@@ -421,6 +511,7 @@ class FeatureStore:
         self._checkpoint()
         removed = {
             "candidate_cache": max(0, candidates),
+            "profile_cache": max(0, profiles),
             "compatibility_cache": max(0, compatibility),
             "daily_vibe_questions": max(0, vibe_questions),
             "daily_match_vibe_answers": max(0, vibe_answers),
@@ -428,8 +519,9 @@ class FeatureStore:
         }
         if sum(removed.values()):
             _OPERATIONS_LOGGER.info(
-                "expired feature caches pruned candidates=%d compatibility=%d daily_vibe_questions=%d daily_vibe_answers=%d daily_vibe_comparisons=%d",
+                "expired feature caches pruned candidates=%d profiles=%d compatibility=%d daily_vibe_questions=%d daily_vibe_answers=%d daily_vibe_comparisons=%d",
                 removed["candidate_cache"],
+                removed["profile_cache"],
                 removed["compatibility_cache"],
                 removed["daily_vibe_questions"],
                 removed["daily_match_vibe_answers"],
@@ -1307,6 +1399,9 @@ class FeatureStore:
         user_id = int(user_id)
         with self._connection() as connection:
             connection.execute(
+                "DELETE FROM profile_cache WHERE user_id=?", (user_id,)
+            )
+            connection.execute(
                 "DELETE FROM candidate_cache WHERE user_id=? OR candidate_id=?",
                 (user_id, user_id),
             )
@@ -1315,6 +1410,122 @@ class FeatureStore:
                 (user_id, user_id),
             )
             connection.commit()
+
+    def invalidate_profile_cache(self, user_id=None):
+        self._ensure_initialized()
+        with self._connection() as connection:
+            if user_id is None:
+                connection.execute("DELETE FROM profile_cache")
+                connection.execute("DELETE FROM candidate_cache")
+                connection.execute("DELETE FROM compatibility_cache")
+            else:
+                user_id = int(user_id)
+                connection.execute(
+                    "DELETE FROM profile_cache WHERE user_id=?", (user_id,)
+                )
+                connection.execute(
+                    "DELETE FROM candidate_cache WHERE user_id=? OR candidate_id=?",
+                    (user_id, user_id),
+                )
+                connection.execute(
+                    "DELETE FROM compatibility_cache WHERE user_low_id=? OR user_high_id=?",
+                    (user_id, user_id),
+                )
+            connection.commit()
+
+    def cache_profiles(self, profiles, max_rows=MAX_CACHED_PROFILE_ROWS):
+        self._ensure_initialized()
+        if isinstance(max_rows, bool) or not 1 <= int(max_rows) <= MAX_CACHED_PROFILE_ROWS:
+            raise ValueError(
+                f"Profile cache row limit must be between 1 and {MAX_CACHED_PROFILE_ROWS}."
+            )
+        entries = [_sanitize_cached_profile(profile) for profile in profiles]
+        if not entries:
+            return 0
+        estimated = sum(len(encoded.encode("utf-8")) for _, encoded in entries) + 65536
+
+        def persist(connection):
+            now = _utc_timestamp()
+            connection.executemany(
+                """INSERT INTO profile_cache
+                   (user_id,profile_json,cached_at,last_accessed_at)
+                   VALUES (?,?,?,?)
+                   ON CONFLICT(user_id) DO UPDATE SET
+                     profile_json=excluded.profile_json,
+                     cached_at=excluded.cached_at,
+                     last_accessed_at=excluded.last_accessed_at""",
+                [(user_id, encoded, now, now) for user_id, encoded in entries],
+            )
+            connection.execute(
+                """DELETE FROM profile_cache
+                   WHERE user_id IN (
+                     SELECT user_id FROM profile_cache
+                     ORDER BY last_accessed_at DESC,cached_at DESC,user_id DESC
+                     LIMIT -1 OFFSET ?
+                   )""",
+                (int(max_rows),),
+            )
+            return len(entries)
+
+        count = self._write(estimated, persist)
+        _OPERATIONS_LOGGER.info("profile cache updated count=%d", count)
+        return count
+
+    def get_profile_cache(self, user_id, ttl_seconds=PROFILE_CACHE_TTL_SECONDS):
+        self._ensure_initialized()
+        if isinstance(ttl_seconds, bool) or not 1 <= int(ttl_seconds) <= 86_400:
+            raise ValueError("Profile cache TTL must be between 1 second and 24 hours.")
+        user_id = int(user_id)
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT profile_json,cached_at FROM profile_cache
+                   WHERE user_id=? AND cached_at>datetime('now',?)""",
+                (user_id, f"-{int(ttl_seconds)} seconds"),
+            ).fetchone()
+            if not row:
+                return None
+            connection.execute(
+                "UPDATE profile_cache SET last_accessed_at=? WHERE user_id=?",
+                (_utc_timestamp(), user_id),
+            )
+            connection.commit()
+        profile = json.loads(row[0])
+        profile["cached_at"] = row[1]
+        return profile
+
+    def get_cached_profiles(
+        self,
+        ttl_seconds=PROFILE_CACHE_TTL_SECONDS,
+        limit=MAX_CACHED_PROFILE_ROWS,
+    ):
+        self._ensure_initialized()
+        if isinstance(ttl_seconds, bool) or not 1 <= int(ttl_seconds) <= 86_400:
+            raise ValueError("Profile cache TTL must be between 1 second and 24 hours.")
+        if isinstance(limit, bool) or not 1 <= int(limit) <= MAX_CACHED_PROFILE_ROWS:
+            raise ValueError(
+                f"Profile cache read limit must be between 1 and {MAX_CACHED_PROFILE_ROWS}."
+            )
+        now = _utc_timestamp()
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT user_id,profile_json,cached_at FROM profile_cache
+                   WHERE cached_at>datetime('now',?)
+                   ORDER BY last_accessed_at DESC,cached_at DESC,user_id DESC
+                   LIMIT ?""",
+                (f"-{int(ttl_seconds)} seconds", int(limit)),
+            ).fetchall()
+            if rows:
+                connection.executemany(
+                    "UPDATE profile_cache SET last_accessed_at=? WHERE user_id=?",
+                    [(now, row[0]) for row in rows],
+                )
+                connection.commit()
+        profiles = []
+        for user_id, encoded, cached_at in rows:
+            profile = json.loads(encoded)
+            profile["cached_at"] = cached_at
+            profiles.append(profile)
+        return profiles
 
     def invalidate_interaction(self, actor_id, target_id):
         self._ensure_initialized()

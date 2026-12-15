@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 
 GENDER_CODES = frozenset({"man", "woman", "nonbinary", "self_describe"})
@@ -128,6 +128,66 @@ def interest_overlap_count(first: object, second: object) -> int:
         }
 
     return len(values(first) & values(second))
+
+
+def cached_discovery_rows(
+    profiles,
+    columns,
+    excluded_ids,
+    min_age,
+    max_age,
+    liked_me,
+    boosted_ids=(),
+    now=None,
+):
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    recent_cutoff = now - timedelta(hours=72)
+    excluded_ids = set(excluded_ids)
+    liked_me = set(liked_me)
+    boosted_ids = set(boosted_ids)
+    rows = []
+    for profile in profiles:
+        try:
+            profile_id = int(profile["id"])
+            age = int(profile.get("age") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (
+            profile_id in excluded_ids
+            or age < 18
+            or profile.get("is_approved") != 1
+            or profile.get("is_blocked") != 0
+            or profile.get("is_rejected") != 0
+            or not candidate_accepts_age(age, min_age, max_age)
+        ):
+            continue
+
+        try:
+            boosted = bool(
+                profile.get("boosted_until")
+                and datetime.strptime(
+                    profile["boosted_until"], "%Y-%m-%d %H:%M:%S"
+                ) > now
+            )
+        except (TypeError, ValueError):
+            boosted = False
+        try:
+            active_at = datetime.strptime(
+                profile.get("last_active", ""), "%Y-%m-%d %H:%M:%S"
+            )
+            activity_bucket = int(active_at < recent_cutoff)
+        except (TypeError, ValueError):
+            activity_bucket = 1
+        priority = (
+            0 if boosted or profile_id in boosted_ids
+            else 1 if profile_id in liked_me
+            else 2
+        )
+        rows.append(
+            tuple(profile.get(column) for column in columns)
+            + (priority, activity_bucket)
+        )
+    return rows
 
 
 def discovery_rank(

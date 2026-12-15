@@ -238,6 +238,11 @@ addresses. Remote provider configuration does not require local model hosting.
 - Local feature data, compatibility/cache records, rate-limit state, and
   outbox events are bounded and pruned. The primary database and feature store
   are separate.
+- Remote profile snapshots use an allowlisted local read-through cache with a
+  20-minute freshness window, a 30-minute maximum stale fallback during
+  transient Turso outages, and a 10,000-profile LRU cap. Profile and block
+  changes invalidate affected cache entries immediately; discovery still
+  applies visibility, age, relationship, and mutual-preference checks.
 - Chat-feedback prompts use only the bounded recent-message excerpt described
   above; provider credentials are sent only as request authentication and are
   not included in prompts or application logs.
