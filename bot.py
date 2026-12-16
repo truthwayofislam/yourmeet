@@ -3,6 +3,7 @@ import json
 import logging
 import warnings
 warnings.filterwarnings("ignore", message=".*per_message=False.*", category=UserWarning)
+import time
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from telegram.ext import (
@@ -43,8 +44,8 @@ LANGUAGE_OPTIONS = [
 (
     SETUP_NAME, SETUP_AGE, SETUP_GENDER, SETUP_GENDER_CUSTOM,
     SETUP_PREFERENCES, SETUP_CITY, SETUP_BIO, SETUP_DATING_INTENT,
-    SETUP_VIBE, SETUP_PHOTO,
-) = range(10)
+    SETUP_VIBE, SETUP_PHOTO, SETUP_VOICE,
+) = range(11)
 
 _ERROR_LOGGER = logging.getLogger("vibely.errors")
 
@@ -100,9 +101,20 @@ def build_bot() -> Application:
             SETUP_VIBE: [PrivateCallbackQueryHandler(setup_vibe_answer, pattern=r"^vibeonboard:")],
             SETUP_PHOTO:         [
                 MessageHandler(filters.PHOTO & PRIV, setup_photo),
+                MessageHandler(filters.VIDEO & PRIV, setup_photo),
                 # Text at the photo step must NOT fall through to chat routing
                 # — guide the user back instead of a dead end.
                 MessageHandler(filters.TEXT & ~filters.COMMAND & PRIV, setup_photo_remind),
+            ],
+            SETUP_VOICE: [
+                MessageHandler(filters.VOICE & PRIV, setup_voice_note),
+                PrivateCallbackQueryHandler(
+                    setup_voice_skip, pattern=r"^setupvoice:skip$"
+                ),
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND & PRIV,
+                    setup_voice_remind,
+                ),
             ],
         },
         fallbacks=[CommandHandler("cancel", cmd_cancel, filters=PRIV)],
@@ -134,6 +146,9 @@ def build_bot() -> Application:
     app.add_handler(PrivateCallbackQueryHandler(cb_vibe, pattern=r"^vibe:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_report, pattern=r"^report:\d+$"))
     app.add_handler(PrivateCallbackQueryHandler(cb_report_reason, pattern=r"^reportreason:"))
+    app.add_handler(PrivateCallbackQueryHandler(
+        cb_message_intro, pattern=r"^message:\d+$"
+    ))
     app.add_handler(PrivateCallbackQueryHandler(cb_like, pattern=r"^like:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_skip, pattern=r"^skip:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_superlike, pattern=r"^superlike:"))
@@ -223,24 +238,190 @@ def _get_user(tg_id: str):
     return user
 
 
+def _telegram_message_error_is_expected(error):
+    message = str(error).casefold()
+    return any(
+        phrase in message
+        for phrase in (
+            "message to delete not found",
+            "message to edit not found",
+            "message is not modified",
+            "message can't be deleted",
+            "message can not be deleted",
+        )
+    )
+
+
+async def _safe_delete_message(bot, chat_id: int, message_id: int) -> bool:
+    from telegram.error import TelegramError
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        return True
+    except TelegramError as exc:
+        if _telegram_message_error_is_expected(exc):
+            _ERROR_LOGGER.debug(
+                "transient message already unavailable operation=delete"
+            )
+        else:
+            _ERROR_LOGGER.warning(
+                "transient message cleanup failed operation=delete error_type=%s",
+                type(exc).__name__,
+            )
+        return False
+
+
+async def _safe_delete_update_message(ctx, chat_id: int, message) -> bool:
+    message_id = getattr(message, "message_id", None)
+    if not message_id:
+        return False
+    return await _safe_delete_message(ctx.bot, chat_id, message_id)
+
+
+async def _safe_edit_message_text(message, text, **kwargs) -> bool:
+    from telegram.error import TelegramError
+    try:
+        await message.edit_text(text, **kwargs)
+        return True
+    except TelegramError as exc:
+        if "message is not modified" in str(exc).casefold():
+            return True
+        if _telegram_message_error_is_expected(exc):
+            _ERROR_LOGGER.debug(
+                "transient message already unavailable operation=edit_text"
+            )
+        else:
+            _ERROR_LOGGER.warning(
+                "transient message update failed operation=edit_text error_type=%s",
+                type(exc).__name__,
+            )
+        return False
+
+
+async def _safe_edit_message_reply_markup(message, reply_markup=None) -> bool:
+    from telegram.error import TelegramError
+    try:
+        await message.edit_reply_markup(reply_markup=reply_markup)
+        return True
+    except TelegramError as exc:
+        if "message is not modified" in str(exc).casefold():
+            return True
+        if _telegram_message_error_is_expected(exc):
+            _ERROR_LOGGER.debug(
+                "profile keyboard already unavailable operation=edit_markup"
+            )
+        else:
+            _ERROR_LOGGER.warning(
+                "profile keyboard update failed error_type=%s",
+                type(exc).__name__,
+            )
+        return False
+
+
+async def _send_chat_action(bot, chat_id: int, action: str) -> bool:
+    from telegram.error import TelegramError
+    try:
+        await bot.send_chat_action(chat_id=chat_id, action=action)
+        return True
+    except TelegramError as exc:
+        _ERROR_LOGGER.debug(
+            "chat action unavailable action=%s error_type=%s",
+            action,
+            type(exc).__name__,
+        )
+        return False
+
+
+def _claim_browse_card_action(ctx, query):
+    message = getattr(query, "message", None)
+    if not message:
+        return None
+    key = f"{getattr(message, 'chat_id', '')}:{message.message_id}"
+    states = ctx.user_data.setdefault("browse_card_actions", {})
+    if key in states:
+        return None
+    states[key] = "pending"
+    while len(states) > 20:
+        states.pop(next(iter(states)))
+    return key
+
+
+def _finish_browse_card_action(ctx, key, *, succeeded):
+    states = ctx.user_data.get("browse_card_actions", {})
+    if succeeded:
+        states[key] = "done"
+    else:
+        states.pop(key, None)
+
+
 async def _cleanup_chat(ctx, chat_id: int):
     last_id = ctx.user_data.get("last_keyboard_msg_id")
     if last_id:
-        try:
-            await ctx.bot.delete_message(chat_id=chat_id, message_id=last_id)
-        except Exception:
-            pass
+        await _safe_delete_message(ctx.bot, chat_id, last_id)
         ctx.user_data["last_keyboard_msg_id"] = None
 
     recent = ctx.user_data.get("recent_bot_msg_ids", [])
     if not recent:
         return
     for mid in recent:
-        try:
-            await ctx.bot.delete_message(chat_id=chat_id, message_id=mid)
-        except Exception:
-            pass
+        await _safe_delete_message(ctx.bot, chat_id, mid)
     ctx.user_data["recent_bot_msg_ids"] = []
+
+
+async def _finish_transient_status(
+    status_message,
+    fallback_message,
+    ctx,
+    text,
+    *,
+    reply_markup=None,
+):
+    if status_message and await _safe_edit_message_text(
+        status_message,
+        text,
+        parse_mode="HTML",
+        reply_markup=reply_markup,
+    ):
+        if ctx:
+            await _track_bot_message(ctx, status_message.message_id)
+        return True
+    if status_message:
+        await _safe_delete_message(
+            ctx.bot if ctx else status_message.get_bot(),
+            status_message.chat_id,
+            status_message.message_id,
+        )
+    sent = await fallback_message.reply_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=reply_markup,
+    )
+    if ctx:
+        await _track_bot_message(ctx, sent.message_id)
+    return False
+
+
+def _match_action_keyboard():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("💬 Open matches", callback_data="cmd:matches")
+    ]])
+
+
+def _discovery_help_keyboard(*, include_share=False):
+    rows = [[InlineKeyboardButton(
+        "🎯 Adjust filters",
+        callback_data="cmd:filters",
+    )]]
+    if include_share:
+        rows.append([InlineKeyboardButton(
+            "🔗 Invite friends",
+            callback_data="cmd:share",
+        )])
+    else:
+        rows.append([InlineKeyboardButton(
+            "👑 Premium",
+            callback_data="cmd:premium",
+        )])
+    return InlineKeyboardMarkup(rows)
 
 
 async def _track_bot_message(ctx, message_id: int):
@@ -293,8 +474,11 @@ def _browse_keyboard(
     rows = [
         [
             InlineKeyboardButton("❤️ Like", callback_data=f"like:{target_id}"),
-            InlineKeyboardButton("👎 Skip", callback_data=f"skip:{target_id}"),
+            InlineKeyboardButton(
+                "💬 Message", callback_data=f"message:{target_id}"
+            ),
         ],
+        [InlineKeyboardButton("👎 Skip", callback_data=f"skip:{target_id}")],
     ]
     if super_left > 0:
         rows.append([InlineKeyboardButton(sl_text, callback_data=f"superlike:{target_id}")])
@@ -316,6 +500,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     tg_user = update.effective_user
     tg_id = str(tg_user.id)
     lang = (tg_user.language_code or "en")[:2]
+    await _send_chat_action(ctx.bot, update.effective_chat.id, "typing")
 
     if ctx.args:
         ref_code = ctx.args[0]
@@ -385,7 +570,10 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # Profile incomplete — start setup
     if (
-        not user or not user.photo or not user.age or not user.gender
+        not user
+        or not (user.photo or getattr(user, "profile_video", ""))
+        or not user.age
+        or not user.gender
         or not parse_preferences(getattr(user, "interested_in", ""))
     ):
         m = await update.message.reply_text(
@@ -398,27 +586,34 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # Fully set up
     await _cleanup_chat(ctx, update.effective_chat.id)
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🔍 Browse Profiles", callback_data="next"),
-            InlineKeyboardButton("💕 Matches", callback_data="cmd:matches"),
-        ],
-        [
-            InlineKeyboardButton("👤 My Profile", callback_data="cmd:profile"),
-            InlineKeyboardButton("📊 Stats", callback_data="cmd:stats"),
-        ],
-        [
-            InlineKeyboardButton("👑 Premium", callback_data="cmd:premium"),
-            InlineKeyboardButton("📖 Commands", callback_data="cmd:help"),
-        ],
-    ])
+    if user.is_approved:
+        text = f"👋 Welcome back, <b>{esc(user.name)}</b>!\n\nWhat would you like to do?"
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔍 Browse", callback_data="next")],
+            [InlineKeyboardButton("👤 My Profile", callback_data="cmd:profile")],
+            [InlineKeyboardButton("💕 Matches", callback_data="cmd:matches")],
+        ])
+    else:
+        text = s(lang, "welcome")
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🔍 Browse Profiles", callback_data="next"),
+                InlineKeyboardButton("💕 Matches", callback_data="cmd:matches"),
+            ],
+            [
+                InlineKeyboardButton("👤 My Profile", callback_data="cmd:profile"),
+                InlineKeyboardButton("📊 Stats", callback_data="cmd:stats"),
+            ],
+            [
+                InlineKeyboardButton("👑 Premium", callback_data="cmd:premium"),
+                InlineKeyboardButton("📖 Commands", callback_data="cmd:help"),
+            ],
+        ])
     sent = await update.message.reply_text(
-        s(lang, "welcome"),
+        text,
         parse_mode="HTML",
         reply_markup=keyboard,
     )
-    if user.is_approved:
-        _prefetch_candidates(user)
     ctx.user_data["last_keyboard_msg_id"] = sent.message_id
     await _track_bot_message(ctx, sent.message_id)
     return ConversationHandler.END
@@ -947,7 +1142,7 @@ async def setup_vibe_answer(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def setup_photo_remind(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """User typed text at the photo step — redirect instead of dead-ending."""
+    """User typed text at the profile-media step."""
     try:
         await update.message.delete()
     except Exception:
@@ -955,10 +1150,18 @@ async def setup_photo_remind(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     tg_id = str(update.effective_user.id)
     await _edit_setup_msg(
         ctx, update.effective_chat.id, tg_id,
-        "📷 That was text — please send a <b>photo</b> to finish your profile:",
+        "📷 That was text — please send a photo or a video up to 10 seconds:",
         parse_mode="HTML",
     )
     return SETUP_PHOTO
+
+
+def valid_profile_video_duration(duration):
+    return (
+        isinstance(duration, int)
+        and not isinstance(duration, bool)
+        and 1 <= duration <= 10
+    )
 
 
 async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -968,22 +1171,142 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.delete()
     except Exception:
         pass
-    photo = update.message.photo[-1]
-    main_file_id = photo.file_id   # MAIN bot's id — browse cards + /photo proxy need this
-    # Telegram file_ids are BOT-SCOPED: an admin-bot file_id cannot be sent by
-    # the main bot (and vice versa). Store both:
-    #   users.photo       -> main bot's id  (browse, /photo proxy)
-    #   users.photo_admin -> admin bot's id (review cards)
-    admin_file_id = ""
-    try:
-        from storage import store_photo_from_file_id
-        uploaded = await store_photo_from_file_id(ctx.bot, main_file_id)
-        if uploaded != main_file_id:
-            admin_file_id = uploaded
-    except Exception as e:
-        print(f"[SETUP] storage upload failed: {type(e).__name__}")
-    file_id = main_file_id
+    s = await _get_setup_data(tg_id)
+    d = s["data"]
+    if update.message.video:
+        video = update.message.video
+        if not valid_profile_video_duration(video.duration):
+            sent = await update.message.reply_text(
+                "Please send a video that is 10 seconds or shorter."
+            )
+            await _track_bot_message(ctx, sent.message_id)
+            return SETUP_PHOTO
+        media_type = "video"
+        file_id = video.file_id
+        duration = video.duration
+        try:
+            from storage import store_media_from_file_id
+            admin_file_id = await store_media_from_file_id(file_id, "video")
+        except Exception as exc:
+            _ERROR_LOGGER.warning(
+                "profile video storage unavailable error_type=%s",
+                type(exc).__name__,
+            )
+            sent = await update.message.reply_text(
+                "I couldn't securely store that video for profile review. "
+                "Please try sending it again."
+            )
+            await _track_bot_message(ctx, sent.message_id)
+            return SETUP_PHOTO
+        d["profile_video"] = file_id
+        d["profile_video_admin"] = admin_file_id
+        d["profile_video_duration"] = duration
+        d["photo"] = ""
+        d["photo_admin"] = ""
+        d["photos"] = "[]"
+    elif update.message.photo:
+        media_type = "photo"
+        photo = update.message.photo[-1]
+        file_id = photo.file_id
+        duration = 0
+        try:
+            from storage import store_photo_from_file_id
+            admin_file_id = await store_photo_from_file_id(ctx.bot, file_id)
+        except Exception as exc:
+            _ERROR_LOGGER.warning(
+                "profile photo storage unavailable error_type=%s",
+                type(exc).__name__,
+            )
+            sent = await update.message.reply_text(
+                "I couldn't securely store that photo for profile review. "
+                "Please try sending it again."
+            )
+            await _track_bot_message(ctx, sent.message_id)
+            return SETUP_PHOTO
+        d["profile_video"] = ""
+        d["profile_video_admin"] = ""
+        d["profile_video_duration"] = 0
+        d["photo"] = file_id
+        d["photo_admin"] = admin_file_id
+        d["photos"] = json.dumps([file_id])
+    else:
+        return SETUP_PHOTO
 
+    d["profile_media_type"] = media_type
+    d["profile_media_id"] = file_id
+    d["profile_media_admin_id"] = admin_file_id
+    _save_setup_data(tg_id, data=d)
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Skip voice note", callback_data="setupvoice:skip")
+    ]])
+    sent = await ctx.bot.send_message(
+        chat_id,
+        "🎙️ Optional: send a short voice note for verification. "
+        "You can skip this and use Vibely normally.",
+        reply_markup=keyboard,
+    )
+    await _track_bot_message(ctx, sent.message_id)
+    return SETUP_VOICE
+
+
+async def setup_voice_remind(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Voice is optional. Send a Telegram voice note or tap “Skip voice note”."
+    )
+    return SETUP_VOICE
+
+
+async def setup_voice_note(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    tg_id = str(update.effective_user.id)
+    voice = update.message.voice
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    setup = await _get_setup_data(tg_id)
+    data = setup["data"]
+    data["voice_note"] = voice.file_id
+    try:
+        from storage import store_media_from_file_id
+        stored_id = await store_media_from_file_id(voice.file_id, "voice")
+    except Exception as exc:
+        _ERROR_LOGGER.warning(
+            "optional voice storage unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        data["voice_note"] = ""
+        data["voice_note_admin"] = ""
+        await update.message.reply_text(
+            "The optional voice note couldn't be saved; continuing without it."
+        )
+        _save_setup_data(tg_id, data=data)
+        return await _finish_profile_setup(update, ctx)
+    data["voice_note_admin"] = stored_id
+    _save_setup_data(tg_id, data=data)
+    return await _finish_profile_setup(update, ctx)
+
+
+async def setup_voice_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    tg_id = str(update.effective_user.id)
+    setup = await _get_setup_data(tg_id)
+    setup["data"]["voice_note"] = ""
+    setup["data"]["voice_note_admin"] = ""
+    _save_setup_data(tg_id, data=setup["data"])
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception as exc:
+        _ERROR_LOGGER.debug(
+            "optional voice prompt cleanup unavailable error_type=%s",
+            type(exc).__name__,
+        )
+    return await _finish_profile_setup(update, ctx)
+
+
+async def _finish_profile_setup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    tg_id = str(update.effective_user.id)
+    chat_id = update.effective_chat.id
     s = await _get_setup_data(tg_id)
     d = s["data"]
     name = d.get("name", update.effective_user.first_name or "User")
@@ -994,8 +1317,34 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     city = d.get("city", "")
     bio = d.get("bio", "")
     dating_intent = d.get("dating_intent", "long_term")
+    media_type = d.get("profile_media_type", "photo")
+    file_id = d.get("profile_media_id", "")
+    admin_file_id = d.get("profile_media_admin_id", "")
+    photo_id = file_id if media_type == "photo" else ""
+    photo_admin_id = admin_file_id if media_type == "photo" else ""
+    video_id = file_id if media_type == "video" else ""
+    video_admin_id = admin_file_id if media_type == "video" else ""
+    raw_video_duration = d.get("profile_video_duration", 0)
+    video_duration = (
+        raw_video_duration
+        if valid_profile_video_duration(raw_video_duration)
+        else 0
+    )
+    voice_id = d.get("voice_note", "") or ""
+    voice_admin_id = d.get("voice_note_admin", "") or ""
 
-    if not age or gender not in GENDER_CODES or not parse_preferences(interested_in):
+    if (
+        not age
+        or gender not in GENDER_CODES
+        or not parse_preferences(interested_in)
+        or media_type not in {"photo", "video"}
+        or (
+            media_type == "video"
+            and not valid_profile_video_duration(video_duration)
+        )
+        or not file_id
+        or (media_type == "video" and not valid_profile_video_duration(video_duration))
+    ):
         sent = await ctx.bot.send_message(chat_id, "Something went wrong. Please use /start to begin again.")
         await _track_bot_message(ctx, sent.message_id)
         return ConversationHandler.END
@@ -1021,7 +1370,7 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     cols = ", ".join(USER_COLS)
     row = db.execute(f"SELECT {cols} FROM users WHERE telegram_id=?", (tg_id,)).fetchone()
     existing = row_to_user(row)
-    photos_json = json.dumps([file_id])
+    photos_json = json.dumps([photo_id]) if photo_id else "[]"
 
     # In edit mode, preserve the user's approval status so editing a profile
     # doesn't force them back into the review queue — EXCEPT rejected users,
@@ -1035,40 +1384,55 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             db.execute(
                 """UPDATE users SET name=?, age=?, gender=?, gender_self_description=?,
                    interested_in=?, dating_intent=?, bio=?, city=?, lat=?, lng=?,
-                   photo=?, photo_admin=?, photos=?, terms_accepted=1, terms_version=?
+                   photo=?, photo_admin=?, photos=?, profile_media_type=?,
+                   profile_video=?, profile_video_admin=?, profile_video_duration=?,
+                   voice_note=?, voice_note_admin=?, terms_accepted=1, terms_version=?
                    WHERE id=?""",
                 (name, age, gender, gender_self_description, json.dumps(interested_in),
-                 dating_intent, bio, city, lat, lng, file_id, admin_file_id,
-                 photos_json, TERMS_VERSION, existing.id),
+                 dating_intent, bio, city, lat, lng, photo_id, photo_admin_id,
+                 photos_json, media_type, video_id, video_admin_id, video_duration,
+                 voice_id, voice_admin_id, TERMS_VERSION, existing.id),
             )
         else:
             db.execute(
                 """UPDATE users SET name=?, age=?, gender=?, gender_self_description=?,
                    interested_in=?, dating_intent=?, bio=?, city=?, lat=?, lng=?,
-                   photo=?, photo_admin=?, photos=?, is_approved=0, is_rejected=0,
+                   photo=?, photo_admin=?, photos=?, profile_media_type=?,
+                   profile_video=?, profile_video_admin=?, profile_video_duration=?,
+                   voice_note=?, voice_note_admin=?, is_approved=0, is_rejected=0,
                    terms_accepted=1, terms_version=? WHERE id=?""",
                 (name, age, gender, gender_self_description, json.dumps(interested_in),
-                 dating_intent, bio, city, lat, lng, file_id, admin_file_id,
-                 photos_json, TERMS_VERSION, existing.id),
+                 dating_intent, bio, city, lat, lng, photo_id, photo_admin_id,
+                 photos_json, media_type, video_id, video_admin_id, video_duration,
+                 voice_id, voice_admin_id, TERMS_VERSION, existing.id),
             )
         user_id = existing.id
     else:
         db.execute(
             """INSERT INTO users
                (name, age, gender, gender_self_description, interested_in, dating_intent,
-                bio, city, lat, lng, photo, photo_admin, photos, telegram_id,
+                bio, city, lat, lng, photo, photo_admin, photos, profile_media_type,
+                profile_video, profile_video_admin, profile_video_duration,
+                voice_note, voice_note_admin, telegram_id,
                 terms_accepted, terms_version)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (name, age, gender, gender_self_description, json.dumps(interested_in),
-             dating_intent, bio, city, lat, lng, file_id, admin_file_id,
-             photos_json, tg_id, TERMS_VERSION),
+             dating_intent, bio, city, lat, lng, photo_id, photo_admin_id,
+             photos_json, media_type, video_id, video_admin_id, video_duration,
+             voice_id, voice_admin_id, tg_id, 1, TERMS_VERSION),
         )
         row = db.execute("SELECT id FROM users WHERE telegram_id=?", (tg_id,)).fetchone()
         user_id = row[0]
 
     db.commit()
-    db.close()
     _invalidate_profile_cache(user_id)
+    from database import cache_remote_profiles
+    saved_row = db.execute(
+        f"SELECT {cols} FROM users WHERE id=?", (user_id,)
+    ).fetchone()
+    if saved_row:
+        cache_remote_profiles(db, [row_to_user(saved_row)])
+    db.close()
 
     ref_id = d.get("pending_ref") or ctx.user_data.get("pending_ref")
     if ref_id:
@@ -1078,7 +1442,17 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         from admin_bot import send_for_review
         if not edit_mode or resubmit:
             # Review cards are sent by the ADMIN bot — prefer its own file_id.
-            await send_for_review(user_id, name, age, gender, city, admin_file_id or file_id)
+            await send_for_review(
+                user_id,
+                name,
+                age,
+                gender,
+                city,
+                photo_admin_id or photo_id,
+                media_type=media_type,
+                media_admin_id=video_admin_id,
+                voice_admin_id=voice_admin_id,
+            )
     except Exception as e:
         print(f"[SETUP] admin notify failed: {type(e).__name__}")
 
@@ -1113,15 +1487,16 @@ async def setup_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ── Browse / Swipe ────────────────────────────────────────────────────────────
 
 async def cmd_browse(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    await _send_chat_action(ctx.bot, chat_id, "typing")
     tg_id = str(update.effective_user.id)
-    try:
-        await update.message.delete()
-    except Exception:
-        pass
+    await _safe_delete_update_message(ctx, chat_id, update.message)
     user = _get_user(tg_id)
     lang = (user.language if user else _lang(update)) or "en"
 
-    if not user or not user.photo:
+    if not user or not (
+        user.photo or getattr(user, "profile_video", "")
+    ):
         await _cleanup_chat(ctx, update.effective_chat.id)
         sent = await update.message.reply_text("Complete your profile first with /start")
         await _track_bot_message(ctx, sent.message_id)
@@ -1132,8 +1507,22 @@ async def cmd_browse(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await _track_bot_message(ctx, sent.message_id)
         return
 
-    _prefetch_candidates(user)
-    await _send_next_profile(update.message, user, ctx)
+    status = await update.message.reply_text("🔍 Searching for your next vibe...")
+    keep_status = False
+    try:
+        keep_status = await _send_next_profile(
+            update.message,
+            user,
+            ctx,
+            transient_status=status,
+        )
+    finally:
+        if not keep_status:
+            await _safe_delete_message(
+                ctx.bot,
+                chat_id,
+                status.message_id,
+            )
 
 
 def _feature_store():
@@ -1497,7 +1886,13 @@ def _load_candidate_for_delivery(db, user_id, candidate_id):
     return viewer, candidate
 
 
-async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
+async def _send_next_profile(
+    message,
+    user,
+    ctx=None,
+    force_profile_id=None,
+    transient_status=None,
+):
     from database import get_conn, row_to_user, USER_COLS
     from swipe_quota import ensure_daily_quota
     db = get_conn()
@@ -1515,7 +1910,9 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
         or not fresh_user.is_approved
         or fresh_user.is_blocked
         or fresh_user.is_rejected
-        or not fresh_user.photo
+        or not (
+            fresh_user.photo or getattr(fresh_user, "profile_video", "")
+        )
     ):
         db.close()
         sent = await message.reply_text(s(lang, "not_approved_yet"))
@@ -1532,11 +1929,13 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
 
     if not force_profile_id and not quota["is_premium"] and quota["remaining"] <= 0:
         db.close()
-        sent = await message.reply_text(s(lang, "swipes_over"))
-        if ctx:
-            ctx.user_data["last_keyboard_msg_id"] = sent.message_id
-            await _track_bot_message(ctx, sent.message_id)
-        return
+        return await _finish_transient_status(
+            transient_status,
+            message,
+            ctx,
+            s(lang, "swipes_over"),
+            reply_markup=_discovery_help_keyboard(),
+        )
 
     last_skip = db.execute(
         "SELECT skipped_id FROM skips WHERE user_id=? ORDER BY rowid DESC LIMIT 1",
@@ -1603,28 +2002,13 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
     db.close()
 
     if not profile:
-        # Social proof: "app khali hai" wali feeling is the #1 churn reason
-        # for tiny apps — show recent growth if there is any.
-        from database import get_conn
-        ndb = get_conn()
-        try:
-            row = ndb.execute(
-                "SELECT COUNT(*) FROM users WHERE is_approved=1 AND created_at >= datetime('now','-7 days')"
-            ).fetchone()
-            new_count = row[0] if row else 0
-        except Exception:
-            new_count = 0
-        finally:
-            ndb.close()
-        extra = f"\n\n{s(lang, 'social_proof', count=new_count)}" if new_count else ""
-        sent = await message.reply_text(
-            s(lang, "no_more_profiles") + extra,
-            parse_mode="HTML",
+        return await _finish_transient_status(
+            transient_status,
+            message,
+            ctx,
+            s(lang, "no_more_profiles"),
+            reply_markup=_discovery_help_keyboard(include_share=True),
         )
-        if ctx:
-            ctx.user_data["last_keyboard_msg_id"] = sent.message_id
-            await _track_bot_message(ctx, sent.message_id)
-        return
 
     super_left = getattr(user, "super_likes_left", 1)
 
@@ -1678,16 +2062,39 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
                 reply_markup=keyboard,
             )
         else:
-            sent = await message.reply_photo(
-                photo=profile.photo,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=keyboard,
-            )
+            if (
+                getattr(profile, "profile_media_type", "photo") == "video"
+                and getattr(profile, "profile_video", "")
+            ):
+                if ctx:
+                    await _send_chat_action(
+                        ctx.bot, message.chat_id, "upload_video"
+                    )
+                sent = await message.reply_video(
+                    video=profile.profile_video,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+            else:
+                if ctx:
+                    await _send_chat_action(
+                        ctx.bot, message.chat_id, "upload_photo"
+                    )
+                sent = await message.reply_photo(
+                    photo=profile.photo,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
         if ctx:
             ctx.user_data["last_keyboard_msg_id"] = sent.message_id
             await _track_bot_message(ctx, sent.message_id)
-    except Exception:
+    except Exception as exc:
+        _ERROR_LOGGER.warning(
+            "discovery profile media delivery failed error_type=%s",
+            type(exc).__name__,
+        )
         sent = await message.reply_text(
             caption + "\n\n" + s(lang, "photo_unavailable"),
             parse_mode="HTML",
@@ -1696,74 +2103,324 @@ async def _send_next_profile(message, user, ctx=None, force_profile_id=None):
         if ctx:
             ctx.user_data["last_keyboard_msg_id"] = sent.message_id
             await _track_bot_message(ctx, sent.message_id)
+    return False
+
+
+async def cb_message_intro(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    raw_target_id = (query.data or "").split(":", 1)[-1]
+    if (
+        not raw_target_id.isascii()
+        or not raw_target_id.isdigit()
+        or len(raw_target_id) > 19
+        or int(raw_target_id) <= 0
+        or int(raw_target_id) > 9_223_372_036_854_775_807
+    ):
+        await query.answer("That profile is unavailable.", show_alert=True)
+        return
+    target_id = int(raw_target_id)
+    pending = ctx.user_data.get("pending_intro")
+    if pending and pending.get("target_id") == target_id:
+        if time.monotonic() - pending.get("started_at", 0) <= 300:
+            await query.answer("You're already writing an intro.", show_alert=True)
+            return
+        ctx.user_data.pop("pending_intro", None)
+    action_key = _claim_browse_card_action(ctx, query)
+    if action_key is None:
+        await query.answer("This profile action is already being handled.")
+        return
+
+    telegram_id = str(update.effective_user.id)
+    succeeded = False
+    try:
+        await query.answer("💌 Preparing your intro…")
+        await _send_chat_action(
+            ctx.bot, update.effective_chat.id, "typing"
+        )
+        user = _get_user(telegram_id)
+        if not user:
+            await query.message.reply_text(
+                "Please complete your profile first."
+            )
+            return
+        if not ratelimit.allow(f"intro-start:{user.id}", 10, 60):
+            await query.message.reply_text(
+                "Please wait before starting another intro.",
+            )
+            return
+        from database import get_conn
+        db = get_conn()
+        try:
+            _viewer, target = _load_candidate_for_delivery(
+                db, user.id, target_id
+            )
+        finally:
+            db.close()
+        if not target:
+            await query.message.reply_text(
+                "This profile is no longer available."
+            )
+            return
+        ctx.user_data["pending_intro"] = {
+            "target_id": target_id,
+            "started_at": time.monotonic(),
+        }
+        await _safe_edit_message_reply_markup(query.message)
+        prompt = await query.message.reply_text(
+            f"💬 Send a short greeting to {esc(target.name)} (up to 40 characters). "
+            "Contact details, usernames, links, and phone numbers aren't allowed. "
+            "Sending it records your Like; chat opens only if they Like back."
+        )
+        await _track_bot_message(ctx, prompt.message_id)
+        succeeded = True
+    finally:
+        _finish_browse_card_action(ctx, action_key, succeeded=succeeded)
+
+
+async def _process_intro_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text):
+    pending = ctx.user_data.get("pending_intro")
+    if not pending:
+        return False
+    if time.monotonic() - pending.get("started_at", 0) > 300:
+        ctx.user_data.pop("pending_intro", None)
+        await update.message.reply_text(
+            "That intro request expired. Open the profile again to start over."
+        )
+        return True
+
+    from intro_messages import validate_intro_message
+    reason = validate_intro_message(text)
+    if reason == "too_long":
+        await update.message.reply_text("Please keep your greeting to 40 characters or fewer.")
+        return True
+    if reason == "contact_info":
+        await update.message.reply_text(
+            "Contact details, usernames, links, and phone numbers aren't allowed."
+        )
+        return True
+    if reason:
+        await update.message.reply_text("Please send a short greeting.")
+        return True
+
+    telegram_id = str(update.effective_user.id)
+    user = _get_user(telegram_id)
+    if not user:
+        ctx.user_data.pop("pending_intro", None)
+        await update.message.reply_text("Please complete your profile first.")
+        return True
+    if not ratelimit.allow(f"intro-send:{user.id}", 5, 60):
+        await update.message.reply_text("Please wait before sending another intro.")
+        return True
+
+    await _send_chat_action(
+        ctx.bot, update.effective_chat.id, "typing"
+    )
+    status = await update.message.reply_text("💌 Sending your intro + Like…")
+    try:
+        result = await _do_like(
+            user,
+            int(pending["target_id"]),
+            is_super=False,
+            intro_message=text.strip(),
+        )
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "intro interaction failed error_type=%s",
+            type(exc).__name__,
+        )
+        result = "error"
+    if result in {"sent", "matched"}:
+        ctx.user_data.pop("pending_intro", None)
+        await _finish_transient_status(
+            status,
+            update.message,
+            ctx,
+            "💌 Intro + Like sent. Chat opens if they Like you back."
+            if result == "sent"
+            else "🎉 It's a Vibe! Your chat is open.",
+            reply_markup=(
+                None if result == "sent" else _match_action_keyboard()
+            ),
+        )
+    elif result == "delivery_failed":
+        ctx.user_data.pop("pending_intro", None)
+        await _finish_transient_status(
+            status,
+            update.message,
+            ctx,
+            "Your intro and Like were saved, but Telegram couldn't deliver the "
+            "notification, so they may not have seen it."
+        )
+    elif result == "matched_delivery_failed":
+        ctx.user_data.pop("pending_intro", None)
+        await _finish_transient_status(
+            status,
+            update.message,
+            ctx,
+            "It's a match and chat is open, but Telegram couldn't deliver your "
+            "intro notification.",
+            reply_markup=_match_action_keyboard(),
+        )
+    elif result == "quota_exhausted":
+        await _finish_transient_status(
+            status,
+            update.message,
+            ctx,
+            s(getattr(user, "language", "en") or "en", "swipes_over"),
+            reply_markup=_discovery_help_keyboard(),
+        )
+    elif result in {"already_sent", "already_liked"}:
+        ctx.user_data.pop("pending_intro", None)
+        await _finish_transient_status(
+            status,
+            update.message,
+            ctx,
+            "You already used your one-time Like/intro for this profile."
+        )
+    elif result == "unavailable":
+        ctx.user_data.pop("pending_intro", None)
+        await _finish_transient_status(
+            status,
+            update.message,
+            ctx,
+            "This profile is no longer available.",
+        )
+    else:
+        await _finish_transient_status(
+            status,
+            update.message,
+            ctx,
+            "Couldn't save the intro. Nothing was sent; please try again."
+        )
+    return True
 
 
 async def cb_like(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer("❤️ Liked!")
     target_id = int(query.data.split(":")[1])
+    action_key = _claim_browse_card_action(ctx, query)
+    if action_key is None:
+        await query.answer("This profile is already being handled.")
+        return
     tg_id = str(update.effective_user.id)
-    user = _get_user(tg_id)
-    if not user:
-        return
-
-    matched = await _do_like(user, target_id, is_super=False)
-    if matched is None:
-        await query.message.reply_text(
-            "Couldn't save your like. Please try again."
+    succeeded = False
+    try:
+        await query.answer("❤️ Like saved!")
+        await _send_chat_action(
+            ctx.bot, update.effective_chat.id, "typing"
         )
-        return
-    # Re-fetch user so daily_swipes count is fresh for next profile
-    user = _get_user(tg_id)
-    if matched:
-        from database import get_conn, row_to_user, USER_COLS
-        db = get_conn()
-        cols = ", ".join(USER_COLS)
-        target = row_to_user(db.execute(f"SELECT {cols} FROM users WHERE id=?", (target_id,)).fetchone())
-        db.close()
-        if target:
-            mlang = getattr(user, "language", "en") or "en"
-            sent = await query.message.reply_text(
-                s(mlang, "its_a_match", name=esc(target.name)),
-                parse_mode="HTML"
+        user = _get_user(tg_id)
+        if not user:
+            return
+
+        matched = await _do_like(user, target_id, is_super=False)
+        if matched is None:
+            await query.message.reply_text(
+                "Couldn't save your like. Please try again."
+            )
+            return
+        succeeded = True
+        await _safe_edit_message_reply_markup(query.message)
+        user = _get_user(tg_id)
+        match_alert = None
+        if matched:
+            from database import get_conn, row_to_user, USER_COLS
+            db = get_conn()
+            cols = ", ".join(USER_COLS)
+            target = row_to_user(
+                db.execute(
+                    f"SELECT {cols} FROM users WHERE id=?",
+                    (target_id,),
+                ).fetchone()
+            )
+            db.close()
+            if target:
+                mlang = getattr(user, "language", "en") or "en"
+                match_alert = s(
+                    mlang,
+                    "its_a_match",
+                    name=esc(target.name),
+                )
+        await _send_next_profile(query.message, user, ctx)
+        if match_alert:
+            sent = await ctx.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=match_alert,
+                parse_mode="HTML",
+                reply_markup=_match_action_keyboard(),
             )
             await _track_bot_message(ctx, sent.message_id)
-    await _send_next_profile(query.message, user, ctx)
+    finally:
+        _finish_browse_card_action(
+            ctx, action_key, succeeded=succeeded
+        )
 
 
 async def cb_superlike(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    tg_id = str(update.effective_user.id)
-    user = _get_user(tg_id)
-    if not user:
-        return
-    if user.super_likes_left <= 0:
-        await query.answer("No super likes left today!", show_alert=True)
-        return
-    await query.answer("⭐ Super Liked!")
     target_id = int(query.data.split(":")[1])
-    matched = await _do_like(user, target_id, is_super=True)
-    if matched is None:
-        await query.message.reply_text(
-            "Couldn't save your Super Like. Please try again."
-        )
+    action_key = _claim_browse_card_action(ctx, query)
+    if action_key is None:
+        await query.answer("This profile is already being handled.")
         return
-    # Re-fetch user so super_likes_left count is fresh for next profile
-    user = _get_user(tg_id)
-    if matched:
-        from database import get_conn, row_to_user, USER_COLS
-        db = get_conn()
-        cols = ", ".join(USER_COLS)
-        target = row_to_user(db.execute(f"SELECT {cols} FROM users WHERE id=?", (target_id,)).fetchone())
-        db.close()
-        if target:
-            mlang = getattr(user, "language", "en") or "en"
-            sent = await query.message.reply_text(
-                s(mlang, "its_a_match", name=esc(target.name)) + _match_extra_text(user, target),
-                parse_mode="HTML"
+    succeeded = False
+    try:
+        await query.answer("⭐ Super Like…")
+        await _send_chat_action(
+            ctx.bot, update.effective_chat.id, "typing"
+        )
+        tg_id = str(update.effective_user.id)
+        user = _get_user(tg_id)
+        if not user:
+            await query.message.reply_text(
+                "Your profile could not be loaded. Please try /start."
+            )
+            return
+        if user.super_likes_left <= 0:
+            await query.message.reply_text(
+                "No Super Likes left today. You can still use Like or Skip."
+            )
+            return
+        matched = await _do_like(user, target_id, is_super=True)
+        if matched is None:
+            await query.message.reply_text(
+                "Couldn't save your Super Like. Please try again."
+            )
+            return
+        succeeded = True
+        await _safe_edit_message_reply_markup(query.message)
+        user = _get_user(tg_id)
+        match_alert = None
+        if matched:
+            from database import get_conn, row_to_user, USER_COLS
+            db = get_conn()
+            cols = ", ".join(USER_COLS)
+            target = row_to_user(
+                db.execute(
+                    f"SELECT {cols} FROM users WHERE id=?",
+                    (target_id,),
+                ).fetchone()
+            )
+            db.close()
+            if target:
+                mlang = getattr(user, "language", "en") or "en"
+                match_alert = (
+                    s(mlang, "its_a_match", name=esc(target.name))
+                    + _match_extra_text(user, target)
+                )
+        await _send_next_profile(query.message, user, ctx)
+        if match_alert:
+            sent = await ctx.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=match_alert,
+                parse_mode="HTML",
+                reply_markup=_match_action_keyboard(),
             )
             await _track_bot_message(ctx, sent.message_id)
-    await _send_next_profile(query.message, user, ctx)
+    finally:
+        _finish_browse_card_action(
+            ctx, action_key, succeeded=succeeded
+        )
 
 
 REPORT_REASONS = ["fake_profile", "spam", "underage", "harassment", "inappropriate", "other"]
@@ -1932,38 +2589,80 @@ async def _notify_admin_report(bot, reporter, target_id, target_name, reason, co
 async def cb_skip(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     target_id = int(query.data.split(":")[1])
+    action_key = _claim_browse_card_action(ctx, query)
+    if action_key is None:
+        await query.answer("This profile is already being handled.")
+        return
     tg_id = str(update.effective_user.id)
-    user = _get_user(tg_id)
-    if not user or target_id == 0:
-        return
-    slang = getattr(user, "language", "en") or "en"
-    from database import get_conn
-    db = get_conn()
-    from swipe_quota import record_skip
-    status, _event_id = record_skip(
-        db, user.id, target_id, event_id=f"tg:{query.id}"
-    )
-    db.close()
-    if status == "exhausted":
-        await query.answer(s(slang, "swipes_over"), show_alert=True)
-        return
-    await query.answer(s(slang, "skipped"))
-    # Re-fetch so swipe counts are fresh
-    user = _get_user(tg_id)
-    await _send_next_profile(query.message, user, ctx)
+    succeeded = False
+    try:
+        await query.answer("🔍 Searching...")
+        await _send_chat_action(
+            ctx.bot, update.effective_chat.id, "typing"
+        )
+        user = _get_user(tg_id)
+        if not user or target_id == 0:
+            return
+        from database import get_conn
+        db = get_conn()
+        from swipe_quota import record_skip
+        try:
+            status, _event_id = record_skip(
+                db, user.id, target_id, event_id=f"tg:{query.id}"
+            )
+        finally:
+            db.close()
+        if status == "exhausted":
+            succeeded = True
+            await _safe_edit_message_reply_markup(query.message)
+            sent = await ctx.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=s(
+                    getattr(user, "language", "en") or "en",
+                    "swipes_over",
+                ),
+                reply_markup=_discovery_help_keyboard(),
+            )
+            await _track_bot_message(ctx, sent.message_id)
+            return
+        succeeded = True
+        await _safe_edit_message_reply_markup(query.message)
+        user = _get_user(tg_id)
+        await _send_next_profile(query.message, user, ctx)
+    finally:
+        _finish_browse_card_action(
+            ctx, action_key, succeeded=succeeded
+        )
 
 
 async def cb_next(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
-    tg_id = str(update.effective_user.id)
-    user = _get_user(tg_id)  # always fresh fetch
-    if not user:
+    action_key = _claim_browse_card_action(ctx, query)
+    if action_key is None:
+        await query.answer("Already searching for profiles.")
         return
-    if not user.is_approved:
-        await query.answer("⏳ Profile pending approval.", show_alert=True)
-        return
-    await _send_next_profile(query.message, user, ctx)
+    succeeded = False
+    try:
+        await query.answer("🔍 Searching for your next vibe...")
+        await _send_chat_action(
+            ctx.bot, update.effective_chat.id, "typing"
+        )
+        tg_id = str(update.effective_user.id)
+        user = _get_user(tg_id)
+        if not user:
+            return
+        if not user.is_approved:
+            await query.message.reply_text(
+                "⏳ Your profile is still awaiting approval."
+            )
+            succeeded = True
+            return
+        await _send_next_profile(query.message, user, ctx)
+        succeeded = True
+    finally:
+        _finish_browse_card_action(
+            ctx, action_key, succeeded=succeeded
+        )
 
 
 async def _do_like(
@@ -1972,9 +2671,14 @@ async def _do_like(
     is_super: bool,
     paid: bool = False,
     notify: bool = True,
-) -> bool:
+    intro_message: str | None = None,
+) -> bool | str | None:
     from database import get_conn, row_to_user, USER_COLS, DuplicateError
     from swipe_quota import can_like, ensure_daily_quota
+    if intro_message is not None:
+        from intro_messages import validate_intro_message
+        if validate_intro_message(intro_message):
+            return "invalid_message"
     db = get_conn()
 
     local_usage_type = None
@@ -1983,10 +2687,87 @@ async def _do_like(
         # Serialize the like→match→chat sequence so concurrent requests cannot
         # create duplicate likes / matches / chat sessions.
         db.begin()
+        if intro_message is not None:
+            if target_id == user.id:
+                db.rollback()
+                db.close()
+                return "unavailable"
+            profile_rows = db.execute(
+                """SELECT id,age,gender,interested_in,min_age,max_age,
+                          is_approved,is_blocked,is_rejected
+                   FROM users WHERE id IN (?,?)""",
+                (user.id, target_id),
+            ).fetchall()
+            profiles = {int(row[0]): row for row in profile_rows}
+            viewer = profiles.get(int(user.id))
+            target_profile = profiles.get(int(target_id))
+            if (
+                not viewer
+                or not target_profile
+                or viewer[1] is None
+                or target_profile[1] is None
+                or int(viewer[1]) < 18
+                or int(target_profile[1]) < 18
+                or viewer[6] != 1
+                or target_profile[6] != 1
+                or viewer[7] != 0
+                or target_profile[7] != 0
+                or viewer[8] != 0
+                or target_profile[8] != 0
+            ):
+                db.rollback()
+                db.close()
+                return "unavailable"
+            from matching import candidate_accepts_age, is_compatible
+            if (
+                not is_compatible(
+                    viewer[2], viewer[3], target_profile[2], target_profile[3]
+                )
+                or not candidate_accepts_age(
+                    target_profile[1], viewer[4], viewer[5]
+                )
+                or not candidate_accepts_age(
+                    viewer[1], target_profile[4], target_profile[5]
+                )
+            ):
+                db.rollback()
+                db.close()
+                return "unavailable"
+            blocked = db.execute(
+                """SELECT 1 FROM user_blocks
+                   WHERE (blocker_id=? AND blocked_id=?)
+                      OR (blocker_id=? AND blocked_id=?)""",
+                (user.id, target_id, target_id, user.id),
+            ).fetchone()
+            if blocked or db.execute(
+                """SELECT 1 FROM matches
+                   WHERE (user1_id=? AND user2_id=?)
+                      OR (user1_id=? AND user2_id=?)""",
+                (user.id, target_id, target_id, user.id),
+            ).fetchone():
+                db.rollback()
+                db.close()
+                return "unavailable"
+            if db.execute(
+                "SELECT 1 FROM intro_messages WHERE from_user=? AND to_user=?",
+                (user.id, target_id),
+            ).fetchone():
+                db.rollback()
+                db.close()
+                return "already_sent"
+            if db.execute(
+                "SELECT 1 FROM likes WHERE from_user=? AND to_user=?",
+                (user.id, target_id),
+            ).fetchone():
+                db.rollback()
+                db.close()
+                return "already_liked"
+
         if not user.is_premium and not paid:
             if not can_like(db, user.id, is_super=is_super):
                 db.rollback()
-                return False
+                db.close()
+                return "quota_exhausted" if intro_message is not None else False
             quota_state = ensure_daily_quota(db, user.id)
             local_usage_day = quota_state["utc_day"]
             quota_before = db.execute(
@@ -1996,13 +2777,53 @@ async def _do_like(
         else:
             quota_before = None
 
-        # INSERT the like; a UNIQUE violation means another request already
-        # recorded this like — that's fine, treat it as already-liked.
         already = db.execute(
             "SELECT id FROM likes WHERE from_user=? AND to_user=?", (user.id, target_id)
         ).fetchone()
         liked_new = already is None
-        if liked_new:
+        if intro_message is not None:
+            try:
+                # The database trigger inserts the Like within this same
+                # statement, so both records commit atomically on Turso too.
+                db.execute(
+                    """INSERT INTO intro_messages (from_user,to_user,message)
+                       VALUES (?,?,?)""",
+                    (user.id, target_id, intro_message),
+                )
+            except DuplicateError as exc:
+                db.rollback()
+                db.close()
+                error = str(exc).casefold()
+                if "blocked" in error or "unavailable" in error:
+                    return "unavailable"
+                if "quota" in error:
+                    return "quota_exhausted"
+                if "unique" in error or "already liked" in error:
+                    return "already_sent"
+                _ERROR_LOGGER.error(
+                    "intro insert constraint failed error_type=%s",
+                    type(exc).__name__,
+                )
+                return "error"
+            if not db.execute(
+                "SELECT id FROM likes WHERE from_user=? AND to_user=?",
+                (user.id, target_id),
+            ).fetchone():
+                db.rollback()
+                db.close()
+                return "error"
+            if quota_before:
+                quota_after = db.execute(
+                    "SELECT daily_swipes,swipe_bonus_remaining FROM users WHERE id=?",
+                    (user.id,),
+                ).fetchone()
+                if quota_after:
+                    local_usage_type = (
+                        "included"
+                        if quota_before[0] > quota_after[0]
+                        else "bonus"
+                    )
+        elif liked_new:
             try:
                 db.execute(
                     """INSERT INTO likes
@@ -2015,6 +2836,7 @@ async def _do_like(
                     (user.id, target_id),
                 ).fetchone():
                     db.rollback()
+                    db.close()
                     return False
                 if quota_before:
                     quota_after = db.execute(
@@ -2035,11 +2857,33 @@ async def _do_like(
                 (user.id, target_id),
             )
 
-        # Don't notify the target if they blocked the liker.
-        target_blocked_liker = db.execute(
-            "SELECT 1 FROM user_blocks WHERE blocker_id=? AND blocked_id=?",
-            (target_id, user.id),
-        ).fetchone() is not None
+        # Recheck both directions because the block may change during the
+        # intro submission's separately committed Turso statements.
+        if intro_message is not None:
+            target_blocked_liker = db.execute(
+                """SELECT 1 FROM user_blocks
+                   WHERE (blocker_id=? AND blocked_id=?)
+                      OR (blocker_id=? AND blocked_id=?)""",
+                (target_id, user.id, user.id, target_id),
+            ).fetchone() is not None
+            if target_blocked_liker:
+                db.execute(
+                    "DELETE FROM likes WHERE from_user=? AND to_user=?",
+                    (user.id, target_id),
+                )
+                db.execute(
+                    "DELETE FROM intro_messages WHERE from_user=? AND to_user=?",
+                    (user.id, target_id),
+                )
+                db.commit()
+                db.close()
+                _invalidate_interaction_cache(user.id, target_id)
+                return "unavailable"
+        else:
+            target_blocked_liker = db.execute(
+                "SELECT 1 FROM user_blocks WHERE blocker_id=? AND blocked_id=?",
+                (target_id, user.id),
+            ).fetchone() is not None
 
         if target_blocked_liker:
             # A block must be final: drop the target's stale like toward the
@@ -2092,7 +2936,7 @@ async def _do_like(
             type(exc).__name__,
         )
         db.close()
-        return None
+        return "error" if intro_message is not None else None
 
     cols = ", ".join(USER_COLS)
     target = row_to_user(db.execute(f"SELECT {cols} FROM users WHERE id=?", (target_id,)).fetchone())
@@ -2113,7 +2957,10 @@ async def _do_like(
     if match_id and target and not new_match:
         # Re-like of an already-matched profile (old card, /likes Like-back):
         # stay silent — re-sending match notifications was a spam vector.
-        return False
+        if intro_message is not None and liked_new:
+            delivered = await _notify_intro_message(target, user, intro_message)
+            return "matched" if delivered else "matched_delivery_failed"
+        return "matched" if intro_message is not None else False
 
     if match_id and target:
         try:
@@ -2133,9 +2980,20 @@ async def _do_like(
                 await send_vibe_question_to_match(bot_app.bot, match_id, user, target)
         except Exception as e:
             print(f"[LIKE] notify failed: {type(e).__name__}")
+        if intro_message is not None:
+            delivered = await _notify_intro_message(target, user, intro_message)
+            return "matched" if delivered else "matched_delivery_failed"
         return True
 
     # One-sided like — the notification reveals more profile details to Premium users.
+    if (
+        intro_message is not None
+        and liked_new
+        and target
+        and not target_blocked_liker
+    ):
+        delivered = await _notify_intro_message(target, user, intro_message)
+        return "sent" if delivered else "delivery_failed"
     if notify and liked_new and target and target.telegram_id and not target_blocked_liker:
         try:
             from main import bot_app
@@ -2145,20 +3003,24 @@ async def _do_like(
                 await notify_like(bot_app.bot, target, user, premium=False, is_super=is_super)
         except Exception as e:
             print(f"[LIKE] notify_like failed: {type(e).__name__}")
-    return False
+    return "sent" if intro_message is not None else False
 
 
 # ── Commands ──────────────────────────────────────────────────────────────────
 
 async def cmd_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await _send_chat_action(
+        ctx.bot, update.effective_chat.id, "typing"
+    )
     tg_id = str(update.effective_user.id)
-    try:
-        await update.message.delete()
-    except Exception:
-        pass
+    await _safe_delete_update_message(
+        ctx, update.effective_chat.id, update.message
+    )
     user = _get_user(tg_id)
     lang = (user.language if user else _lang(update)) or "en"
-    if not user or not user.photo:
+    if not user or not (
+        user.photo or getattr(user, "profile_video", "")
+    ):
         await _cleanup_chat(ctx, update.effective_chat.id)
         sent = await update.message.reply_text("No profile yet. Use /start to create one.")
         await _track_bot_message(ctx, sent.message_id)
@@ -2217,10 +3079,8 @@ async def cmd_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_matches(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     tg_id = str(update.effective_user.id)
     chat_id = update.effective_chat.id
-    try:
-        await update.message.delete()
-    except Exception:
-        pass
+    await _send_chat_action(ctx.bot, chat_id, "typing")
+    await _safe_delete_update_message(ctx, chat_id, update.message)
     user = _get_user(tg_id)
     lang = (user.language if user else _lang(update)) or "en"
     if not user:
@@ -2266,11 +3126,13 @@ async def cmd_matches(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await _send_chat_action(
+        ctx.bot, update.effective_chat.id, "typing"
+    )
     tg_id = str(update.effective_user.id)
-    try:
-        await update.message.delete()
-    except Exception:
-        pass
+    await _safe_delete_update_message(
+        ctx, update.effective_chat.id, update.message
+    )
     user = _get_user(tg_id)
     if not user:
         await _cleanup_chat(ctx, update.effective_chat.id)
@@ -2810,10 +3672,8 @@ async def cmd_likes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Show Premium users all likes and sell single-profile reveals to others."""
     tg_id = str(update.effective_user.id)
     chat_id = update.effective_chat.id
-    try:
-        await update.message.delete()
-    except Exception:
-        pass
+    await _send_chat_action(ctx.bot, chat_id, "typing")
+    await _safe_delete_update_message(ctx, chat_id, update.message)
     user = _get_user(tg_id)
     if not user:
         return
@@ -2844,6 +3704,13 @@ async def cmd_likes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await _track_bot_message(ctx, sent.message_id)
         return
 
+    intro_messages = {
+        row[0]: row[1]
+        for row in db.execute(
+            "SELECT from_user,message FROM intro_messages WHERE to_user=?",
+            (user.id,),
+        ).fetchall()
+    }
     profile_rows = []
     from profile_privacy import can_view_profile_photo
     for from_id, is_super in rows:
@@ -2854,7 +3721,10 @@ async def cmd_likes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 user.id, liker.id, getattr(liker, "mystery_until", "")
             ):
                 liker.photo = ""
-            profile_rows.append((liker, bool(is_super)))
+                liker.profile_video = ""
+            profile_rows.append(
+                (liker, bool(is_super), intro_messages.get(from_id))
+            )
     unlocked = {
         row[0] for row in db.execute(
             "SELECT liker_id FROM unlocked_likes WHERE user_id=?",
@@ -2867,9 +3737,11 @@ async def cmd_likes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if user.is_premium:
         text = "⭐ <b>Who Liked You</b>\n\n"
         buttons = []
-        for liker, is_super in profile_rows[:10]:
+        for liker, is_super, intro in profile_rows[:10]:
             star = " ⭐ SUPER" if is_super else ""
             text += f"• <b>{esc(liker.name)}</b>, {liker.age} — {esc(liker.city) or '-'}{star}\n"
+            if intro:
+                text += f"  💌 {esc(intro)}\n"
             buttons.append([
                 InlineKeyboardButton(
                     f"❤️ Like back — {liker.name}",
@@ -2884,10 +3756,25 @@ async def cmd_likes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await _track_bot_message(ctx, sent.message_id)
         return
 
-    revealed = [(liker, is_super) for liker, is_super in profile_rows if liker.id in unlocked]
-    locked = [(liker, is_super) for liker, is_super in profile_rows if liker.id not in unlocked]
-    for liker, _is_super in revealed:
-        await _send_liker_profile(ctx.bot, chat_id, liker, ctx)
+    revealed = [
+        (liker, is_super, intro)
+        for liker, is_super, intro in profile_rows
+        if liker.id in unlocked or intro
+    ]
+    locked = [
+        (liker, is_super)
+        for liker, is_super, intro in profile_rows
+        if liker.id not in unlocked and not intro
+    ]
+    for liker, _is_super, intro in revealed:
+        await _send_liker_profile(
+            ctx.bot,
+            chat_id,
+            liker,
+            ctx,
+            note=intro,
+            intro=bool(intro),
+        )
 
     if not locked:
         return
@@ -2912,7 +3799,7 @@ async def cmd_likes(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await _track_bot_message(ctx, sent.message_id)
 
 
-async def _send_liker_profile(bot, chat_id, liker, ctx=None, note=None):
+async def _send_liker_profile(bot, chat_id, liker, ctx=None, note=None, intro=False):
     intent = {
         "long_term": "Long-term",
         "short_term": "Something casual",
@@ -2925,13 +3812,27 @@ async def _send_liker_profile(bot, chat_id, liker, ctx=None, note=None):
         f"✨ Looking for: {intent}"
     )
     if note:
-        text = f"💌 <b>Super Like + note</b>\n\n{esc(note)}\n\n{text}"
+        label = "Short intro" if intro else "Super Like + note"
+        text = f"💌 <b>{label}</b>\n\n{esc(note)}\n\n{text}"
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("❤️ Like back", callback_data=f"like:{liker.id}")],
         [InlineKeyboardButton("⚠️ Report", callback_data=f"report:{liker.id}")],
     ])
     try:
-        if liker.photo:
+        if (
+            getattr(liker, "profile_media_type", "photo") == "video"
+            and getattr(liker, "profile_video", "")
+        ):
+            await _send_chat_action(bot, chat_id, "upload_video")
+            sent = await bot.send_video(
+                chat_id=chat_id,
+                video=liker.profile_video,
+                caption=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        elif liker.photo:
+            await _send_chat_action(bot, chat_id, "upload_photo")
             sent = await bot.send_photo(
                 chat_id=chat_id,
                 photo=liker.photo,
@@ -2951,6 +3852,64 @@ async def _send_liker_profile(bot, chat_id, liker, ctx=None, note=None):
     except Exception as e:
         print(f"[BOT] liker profile delivery failed: {type(e).__name__}")
         raise
+
+
+async def _notify_intro_message(target, liker, message):
+    if (
+        not target.telegram_id
+        or getattr(target, "is_blocked", False)
+        or is_known_blocked_recipient(target.telegram_id)
+    ):
+        return False
+    try:
+        from database import get_conn
+        db = get_conn()
+        try:
+            blocked = db.execute(
+                """SELECT 1 FROM user_blocks
+                   WHERE (blocker_id=? AND blocked_id=?)
+                      OR (blocker_id=? AND blocked_id=?) LIMIT 1""",
+                (target.id, liker.id, liker.id, target.id),
+            ).fetchone()
+        finally:
+            db.close()
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "intro recipient block check failed error_type=%s",
+            type(exc).__name__,
+        )
+        return False
+    if blocked:
+        return False
+    from profile_privacy import can_view_profile_photo
+    if not can_view_profile_photo(
+        target.id,
+        liker.id,
+        getattr(liker, "mystery_until", ""),
+    ):
+        liker.photo = ""
+        liker.profile_video = ""
+    try:
+        from main import bot_app
+        if not bot_app:
+            _ERROR_LOGGER.error("intro notification unavailable bot_not_ready")
+            return False
+        await _send_liker_profile(
+            bot_app.bot,
+            target.telegram_id,
+            liker,
+            note=message,
+            intro=True,
+        )
+        return True
+    except Exception as exc:
+        if remember_if_forbidden(target.telegram_id, error=exc):
+            return False
+        _ERROR_LOGGER.error(
+            "intro notification failed error_type=%s",
+            type(exc).__name__,
+        )
+        return False
 
 
 async def cmd_block(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3120,6 +4079,9 @@ async def cb_chat_match(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Tapping 'Chat with X' from matches list — inform user to just send a message."""
     query = update.callback_query
     await query.answer()
+    await _send_chat_action(
+        ctx.bot, update.effective_chat.id, "typing"
+    )
     match_id = int(query.data.split(":")[1])
     tg_id = str(update.effective_user.id)
     user = _get_user(tg_id)
@@ -3796,6 +4758,8 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     tg_id = str(update.effective_user.id)
     text = (update.message.text or "").strip()
+    if await _process_intro_message(update, ctx, text):
+        return
     if await _process_icebreaker_note(update, ctx, text):
         return
 
@@ -3956,6 +4920,7 @@ async def notify_match(bot, user, matched_with):
             chat_id=user.telegram_id,
             text=text,
             parse_mode="HTML",
+            reply_markup=_match_action_keyboard(),
         )
     except Exception as e:
         if remember_if_forbidden(user.telegram_id, error=e):

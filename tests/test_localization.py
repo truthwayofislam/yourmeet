@@ -155,7 +155,11 @@ class LocalizationTests(unittest.IsolatedAsyncioTestCase):
             effective_chat=SimpleNamespace(id=123),
             message=message,
         )
-        context = SimpleNamespace(args=[], user_data={})
+        context = SimpleNamespace(
+            args=[],
+            user_data={},
+            bot=SimpleNamespace(send_chat_action=AsyncMock()),
+        )
 
         with (
             patch.object(bot, "_get_user", return_value=None),

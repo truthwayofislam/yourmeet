@@ -166,6 +166,8 @@ async def current_user_profile(request: Request, db=Depends(get_db)):
             "bio": user.bio or "",
             "dating_intent": getattr(user, "dating_intent", "long_term") or "long_term",
             "has_photo": bool(getattr(user, "photo", "")),
+            "has_video": bool(getattr(user, "profile_video", "")),
+            "media_type": getattr(user, "profile_media_type", "photo") or "photo",
         },
         "status": {
             "approved": bool(user.is_approved),
@@ -181,7 +183,10 @@ async def current_user_profile(request: Request, db=Depends(get_db)):
                 and user.city
                 and user.bio
                 and getattr(user, "dating_intent", "")
-                and getattr(user, "photo", "")
+                and (
+                    getattr(user, "photo", "")
+                    or getattr(user, "profile_video", "")
+                )
             ),
         },
     })
@@ -197,6 +202,7 @@ async def logout():
 def _delete_user_data(db, user_id: int):
     for tbl, c1, c2 in [
         ("likes", "from_user", "to_user"),
+        ("intro_messages", "from_user", "to_user"),
         ("matches", "user1_id", "user2_id"),
         ("skips", "user_id", "skipped_id"),
         ("referrals", "referrer_id", "referred_id"),

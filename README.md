@@ -12,8 +12,10 @@ profile setup, and authenticated account features.
 
 - Private Telegram onboarding for adults aged 18 and over, with profile
   moderation before a member becomes discoverable.
-- Profile photos, name, age, gender identity, who the member wants to meet,
-  dating intent, bio, and city.
+- Profile photos or Telegram videos up to 10 seconds, name, age, gender
+  identity, who the member wants to meet, dating intent, bio, and city.
+- Optional voice notes for profile verification; skipping voice never blocks
+  onboarding or normal profile use.
 - Inclusive gender and preference choices, plus age and distance filters.
 - Localized onboarding, bot messages, and question prompts. Supported language
   choices include English, Hindi, Spanish, Portuguese, French, German, Russian,
@@ -25,8 +27,11 @@ profile setup, and authenticated account features.
 
 - `/browse` presents approved profiles that satisfy reciprocal gender and age
   preferences, account visibility, block, and other eligibility checks.
-- Members can like, Super Like, or skip profiles. A match is created when both
-  members like each other; a Super Like can include a short introduction note.
+- Members can like, send one 40-character `Message + Like` intro, Super Like,
+  or skip profiles. Intros reject usernames, links, phone numbers, and contact
+  details; repeated intros to the same profile are prevented in the database.
+  Chat unlocks only after both members like each other. A Super Like can include
+  a separate short introduction note.
 - Discovery ranking considers compatibility and profile/reachability signals,
   including shared interests, activity, and boosts. Cached candidates are
   revalidated before delivery so stale cache data cannot override current
@@ -194,7 +199,7 @@ and can be configured independently.
 | `TURSO_DATABASE_URL` | Optional Turso database URL |
 | `TURSO_DATABASE_KEY` | Optional Turso database access token |
 | `LOCAL_DB_PATH` | Local primary SQLite path; defaults to `yourmeet.db` |
-| `TELEGRAM_STORAGE_CHAT_ID` | Optional private Telegram storage chat for profile photos |
+| `TELEGRAM_STORAGE_CHAT_ID` | Optional private Telegram storage chat for profile photos, videos, and voice notes; defaults to the configured admin chat |
 | `FEATURE_STORE_PATH` | Optional path for the local feature/cache SQLite database |
 | `VIBELY_LOG_DIR` | Optional rotating log directory; defaults to `logs/` |
 
@@ -242,7 +247,9 @@ addresses. Remote provider configuration does not require local model hosting.
   20-minute freshness window, a 30-minute maximum stale fallback during
   transient Turso outages, and a 10,000-profile LRU cap. Profile and block
   changes invalidate affected cache entries immediately; discovery still
-  applies visibility, age, relationship, and mutual-preference checks.
+  applies visibility, age, relationship, and mutual-preference checks. Video
+  references and duration metadata are cached for discovery; private voice
+  note file IDs and admin-bot media references are not.
 - Chat-feedback prompts use only the bounded recent-message excerpt described
   above; provider credentials are sent only as request authentication and are
   not included in prompts or application logs.

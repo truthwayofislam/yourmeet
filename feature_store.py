@@ -25,6 +25,8 @@ _PROFILE_CACHE_TEXT_LIMITS = {
     "bio": 1_000,
     "city": 160,
     "photo": 1_024,
+    "profile_media_type": 16,
+    "profile_video": 1_024,
     "interests": 1_000,
     "mystery_until": 32,
     "boosted_until": 32,
@@ -40,6 +42,7 @@ _PROFILE_CACHE_INTEGER_FIELDS = {
     "min_age",
     "max_age",
     "max_distance",
+    "profile_video_duration",
 }
 _PROFILE_CACHE_FLOAT_FIELDS = {"lat", "lng"}
 

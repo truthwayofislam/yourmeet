@@ -630,7 +630,13 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
             effective_user=SimpleNamespace(id=100),
             effective_chat=SimpleNamespace(id=100),
         )
-        ctx = SimpleNamespace(user_data={})
+        ctx = SimpleNamespace(
+            user_data={},
+            bot=SimpleNamespace(
+                send_chat_action=AsyncMock(),
+                delete_message=AsyncMock(),
+            ),
+        )
         user = SimpleNamespace(id=1, language="en", is_premium=False)
 
         with (

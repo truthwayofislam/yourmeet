@@ -21,7 +21,8 @@ _PROFILE_CACHE_FIELDS = frozenset({
     "bio", "city", "lat", "lng", "photo", "interests", "is_approved",
     "is_verified", "is_rejected", "is_blocked", "mystery_until", "min_age",
     "max_age", "max_distance", "dating_intent", "last_active",
-    "boosted_until",
+    "boosted_until", "profile_media_type", "profile_video",
+    "profile_video_duration",
 })
 
 # ── DNS last-known-good cache (Botkeep's shared containers sometimes lose
@@ -437,6 +438,51 @@ def get_db():
         conn.close()
 
 
+def install_intro_message_triggers(db):
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS intro_messages_guard
+           BEFORE INSERT ON intro_messages
+           BEGIN
+               SELECT CASE WHEN NEW.from_user=NEW.to_user
+                   THEN RAISE(ABORT,'intro cannot target sender') END;
+               SELECT CASE WHEN NOT EXISTS (
+                   SELECT 1 FROM users WHERE id=NEW.from_user
+                     AND age>=18 AND is_approved=1
+                     AND is_blocked=0 AND is_rejected=0
+               ) THEN RAISE(ABORT,'intro sender unavailable') END;
+               SELECT CASE WHEN NOT EXISTS (
+                   SELECT 1 FROM users WHERE id=NEW.to_user
+                     AND age>=18 AND is_approved=1
+                     AND is_blocked=0 AND is_rejected=0
+               ) THEN RAISE(ABORT,'intro recipient unavailable') END;
+               SELECT CASE WHEN EXISTS (
+                   SELECT 1 FROM user_blocks
+                   WHERE (blocker_id=NEW.from_user AND blocked_id=NEW.to_user)
+                      OR (blocker_id=NEW.to_user AND blocked_id=NEW.from_user)
+               ) THEN RAISE(ABORT,'intro blocked') END;
+               SELECT CASE WHEN EXISTS (
+                   SELECT 1 FROM likes
+                   WHERE from_user=NEW.from_user AND to_user=NEW.to_user
+               ) THEN RAISE(ABORT,'intro already liked') END;
+               SELECT CASE WHEN COALESCE((
+                   SELECT is_premium FROM users WHERE id=NEW.from_user
+               ),0)=0 AND NOT EXISTS (
+                   SELECT 1 FROM users WHERE id=NEW.from_user
+                     AND (COALESCE(daily_swipes,0)>0
+                          OR COALESCE(swipe_bonus_remaining,0)>0)
+               ) THEN RAISE(ABORT,'intro quota exhausted') END;
+           END"""
+    )
+    db.execute(
+        """CREATE TRIGGER IF NOT EXISTS intro_messages_create_like
+           AFTER INSERT ON intro_messages
+           BEGIN
+               INSERT INTO likes (from_user,to_user,is_super,quota_exempt)
+               VALUES (NEW.from_user,NEW.to_user,0,0);
+           END"""
+    )
+
+
 def init_db():
     conn = get_conn()
 
@@ -454,6 +500,12 @@ def init_db():
             lng REAL DEFAULT 0,
             photo TEXT DEFAULT '',
             photos TEXT DEFAULT '[]',
+            profile_media_type TEXT DEFAULT 'photo',
+            profile_video TEXT DEFAULT '',
+            profile_video_admin TEXT DEFAULT '',
+            profile_video_duration INTEGER DEFAULT 0,
+            voice_note TEXT DEFAULT '',
+            voice_note_admin TEXT DEFAULT '',
             interests TEXT DEFAULT '[]',
             social_handle TEXT DEFAULT '',
             telegram_id TEXT UNIQUE,
@@ -491,6 +543,14 @@ def init_db():
             is_super INTEGER DEFAULT 0,
             quota_exempt INTEGER DEFAULT 0,
             created_at TEXT DEFAULT (datetime('now'))
+        )""",
+        """CREATE TABLE IF NOT EXISTS intro_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_user INTEGER NOT NULL,
+            to_user INTEGER NOT NULL,
+            message TEXT NOT NULL,
+            created_at TEXT DEFAULT (datetime('now')),
+            UNIQUE (from_user, to_user)
         )""",
         """CREATE TABLE IF NOT EXISTS matches (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -807,6 +867,12 @@ def init_db():
         # Telegram file_ids are bot-scoped: browse needs the MAIN bot's id
         # (users.photo), admin review needs the ADMIN bot's re-uploaded id.
         "ALTER TABLE users ADD COLUMN photo_admin TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN profile_media_type TEXT DEFAULT 'photo'",
+        "ALTER TABLE users ADD COLUMN profile_video TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN profile_video_admin TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN profile_video_duration INTEGER DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN voice_note TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN voice_note_admin TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN last_active TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN swipe_bonus_remaining INTEGER DEFAULT 0",
         "ALTER TABLE likes ADD COLUMN quota_exempt INTEGER DEFAULT 0",
@@ -917,6 +983,7 @@ def init_db():
 
     from swipe_quota import install_quota_triggers
     install_quota_triggers(conn)
+    install_intro_message_triggers(conn)
 
     try:
         unresolvable_dates = conn.execute(
@@ -972,6 +1039,12 @@ USER_COLS = [
     "marital_intent", "dating_intent", "deeni_level", "sect", "family_values", "guardian_consented",
     "terms_version",
     "photo_admin",
+    "profile_media_type",
+    "profile_video",
+    "profile_video_admin",
+    "profile_video_duration",
+    "voice_note",
+    "voice_note_admin",
     "last_active",
     ]
 USER_SELECT = ", ".join(USER_COLS)

@@ -167,7 +167,30 @@ async def _send_pending_profile(bot, chat_id: str, user):
     # file_ids are bot-scoped: prefer the ADMIN bot's re-uploaded id, fall
     # back to users.photo (works for pre-storage-integration profiles).
     photo_to_send = getattr(user, "photo_admin", "") or user.photo
-    if photo_to_send:
+    video_to_send = getattr(user, "profile_video_admin", "")
+    voice_to_send = getattr(user, "voice_note_admin", "")
+    if getattr(user, "profile_media_type", "photo") == "video" and video_to_send:
+        try:
+            await bot.send_video(
+                chat_id=chat_id,
+                video=video_to_send,
+                caption=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+            if voice_to_send:
+                try:
+                    await bot.send_voice(chat_id=chat_id, voice=voice_to_send)
+                except Exception as e:
+                    print(f"[ADMIN BOT] send_voice failed: {type(e).__name__}")
+            return
+        except Exception as e:
+            print(f"[ADMIN BOT] send_video failed: {type(e).__name__}")
+            await bot.send_message(
+                chat_id=chat_id, text=text, parse_mode="HTML",
+                reply_markup=keyboard
+            )
+    elif photo_to_send:
         try:
             await bot.send_photo(
                 chat_id=chat_id,
@@ -176,6 +199,11 @@ async def _send_pending_profile(bot, chat_id: str, user):
                 parse_mode="HTML",
                 reply_markup=keyboard,
             )
+            if voice_to_send:
+                try:
+                    await bot.send_voice(chat_id=chat_id, voice=voice_to_send)
+                except Exception as e:
+                    print(f"[ADMIN BOT] send_voice failed: {type(e).__name__}")
             return
         except Exception as e:
             print(f"[ADMIN BOT] send_photo failed: {type(e).__name__}")
@@ -199,7 +227,8 @@ async def cmd_pending(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try:
         row = db.execute(
             f"SELECT {cols} FROM users WHERE is_approved=0 AND is_rejected=0 AND is_blocked=0"
-            f" AND photo!='' AND age IS NOT NULL AND age != 0 AND gender IS NOT NULL AND gender != ''"
+            f" AND (photo!='' OR profile_video!='')"
+            f" AND age IS NOT NULL AND age != 0 AND gender IS NOT NULL AND gender != ''"
             f" ORDER BY created_at ASC LIMIT 1"
         ).fetchone()
     except Exception as e:
@@ -218,16 +247,17 @@ async def cmd_pending_all(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     db = _get_db()
     rows = db.execute(
-        "SELECT id, name, age, gender, photo, is_approved, is_rejected, is_blocked FROM users ORDER BY id DESC LIMIT 30"
+        "SELECT id, name, age, gender, photo, profile_video, is_approved, "
+        "is_rejected, is_blocked FROM users ORDER BY id DESC LIMIT 30"
     ).fetchall()
     if not rows:
         await update.message.reply_text("No users found.")
         return
     lines = []
     for r in rows:
-        uid, name, age, gender, photo, approved, rejected, blocked = r
+        uid, name, age, gender, photo, video, approved, rejected, blocked = r
         g = "👩" if gender in {"female", "woman"} else ("👨" if gender in {"male", "man"} else "🧑")
-        p = "📷" if photo else "❌"
+        p = "🎞" if video else "📷" if photo else "❌"
         if blocked:
             st = "🚫BAN"
         elif rejected:
@@ -314,7 +344,12 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     db = _get_db()
     total = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     approved = db.execute("SELECT COUNT(*) FROM users WHERE is_approved=1").fetchone()[0]
-    pending = db.execute("SELECT COUNT(*) FROM users WHERE is_approved=0 AND is_rejected=0 AND is_blocked=0 AND (photo IS NOT NULL AND photo!='') AND age IS NOT NULL AND gender IS NOT NULL").fetchone()[0]
+    pending = db.execute(
+        """SELECT COUNT(*) FROM users
+           WHERE is_approved=0 AND is_rejected=0 AND is_blocked=0
+             AND (photo!='' OR profile_video!='')
+             AND age IS NOT NULL AND gender IS NOT NULL"""
+    ).fetchone()[0]
     premium = db.execute("SELECT COUNT(*) FROM users WHERE is_premium=1").fetchone()[0]
     matches = db.execute("SELECT COUNT(*) FROM matches").fetchone()[0]
     likes = db.execute("SELECT COUNT(*) FROM likes").fetchone()[0]
@@ -986,7 +1021,8 @@ async def cb_next_pending(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     cols = ", ".join(USER_COLS)
     row = db.execute(
         f"SELECT {cols} FROM users WHERE is_approved=0 AND is_rejected=0 AND is_blocked=0"
-        f" AND photo!='' AND age IS NOT NULL AND age != 0 AND gender IS NOT NULL AND gender != ''"
+        f" AND (photo!='' OR profile_video!='')"
+        f" AND age IS NOT NULL AND age != 0 AND gender IS NOT NULL AND gender != ''"
         f" ORDER BY created_at ASC LIMIT 1"
     ).fetchone()
     if not row:
@@ -1048,7 +1084,18 @@ async def _send_remind(tg_id: str, text: str, parse_mode: str = "HTML") -> bool:
         return False
 
 
-async def send_for_review(user_id: int, name: str, age: int, gender: str, city: str, photo: str):
+async def send_for_review(
+    user_id: int,
+    name: str,
+    age: int,
+    gender: str,
+    city: str,
+    photo: str,
+    *,
+    media_type: str = "photo",
+    media_admin_id: str = "",
+    voice_admin_id: str = "",
+):
     """Called from setup router when new profile is submitted."""
     if not ADMIN_TG_ID or not ADMIN_BOT_TOKEN:
         return False
@@ -1062,13 +1109,39 @@ async def send_for_review(user_id: int, name: str, age: int, gender: str, city: 
     try:
         from telegram import Bot
         bot = Bot(token=ADMIN_BOT_TOKEN)
-        if photo:
+        if media_type == "video" and media_admin_id:
+            try:
+                await bot.send_video(
+                    chat_id=ADMIN_TG_ID,
+                    video=media_admin_id,
+                    caption=text,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+                if voice_admin_id:
+                    try:
+                        await bot.send_voice(
+                            chat_id=ADMIN_TG_ID, voice=voice_admin_id
+                        )
+                    except Exception as e:
+                        print(f"[ADMIN BOT] voice note review failed: {type(e).__name__}")
+                return True
+            except Exception as e:
+                print(f"[ADMIN BOT] send_for_review video failed: {type(e).__name__}")
+        if media_type == "photo" and photo:
             try:
                 await bot.send_photo(
                     chat_id=ADMIN_TG_ID, photo=photo,
                     caption=text, parse_mode="HTML",
                     reply_markup=keyboard,
                 )
+                if voice_admin_id:
+                    try:
+                        await bot.send_voice(
+                            chat_id=ADMIN_TG_ID, voice=voice_admin_id
+                        )
+                    except Exception as e:
+                        print(f"[ADMIN BOT] voice note review failed: {type(e).__name__}")
                 return True
             except Exception as e:
                 print(f"[ADMIN BOT] send_for_review photo failed: {type(e).__name__}")

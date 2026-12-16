@@ -93,6 +93,28 @@ class ProfileCacheTests(unittest.TestCase):
         self.assertEqual(refreshed.name, "Remote name")
         self.assertEqual(len(remote.calls), 2)
 
+    def test_video_metadata_is_cached_but_admin_and_voice_file_ids_are_not(self):
+        profile = database.User({
+            "id": 8,
+            "profile_media_type": "video",
+            "profile_video": "main-video-file-id",
+            "profile_video_admin": "admin-video-file-id",
+            "profile_video_duration": 10,
+            "voice_note": "private-voice-file-id",
+            "voice_note_admin": "admin-voice-file-id",
+        })
+        cached = database.cache_remote_profiles(
+            RemoteProfileConnection({}), [profile]
+        )
+        self.assertEqual(cached, 1)
+        stored = self.store.get_profile_cache(8)
+        self.assertEqual(stored["profile_media_type"], "video")
+        self.assertEqual(stored["profile_video"], "main-video-file-id")
+        self.assertEqual(stored["profile_video_duration"], 10)
+        self.assertNotIn("profile_video_admin", stored)
+        self.assertNotIn("voice_note", stored)
+        self.assertNotIn("voice_note_admin", stored)
+
     def test_profile_read_uses_bounded_stale_cache_only_for_transient_remote_errors(self):
         source = {
             "id": 7,

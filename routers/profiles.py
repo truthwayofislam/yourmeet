@@ -40,7 +40,10 @@ _COLS = ", ".join(USER_COLS)
 async def _upload_profile_photo(image: bytes, content_type: str) -> tuple[str, str]:
     main_token = os.getenv("TELEGRAM_BOTS_KEY", "").strip().strip("'\"")
     admin_token = os.getenv("ADMIN_BOT_TOKEN", "").strip().strip("'\"")
-    storage_chat_id = os.getenv("TELEGRAM_STORAGE_CHAT_ID", "").strip().strip("'\"")
+    storage_chat_id = (
+        os.getenv("TELEGRAM_STORAGE_CHAT_ID", "").strip().strip("'\"")
+        or os.getenv("ADMIN_TG_ID", "").strip().strip("'\"")
+    )
     if not main_token or not admin_token or not storage_chat_id:
         raise ValueError("photo storage is not configured")
 
@@ -265,6 +268,7 @@ def _get_feed(db, user, limit=10):
             ):
                 u.photo = ""
                 u.photos = "[]"
+                u.profile_video = ""
             rank = discovery_rank(
                 r[-2],
                 r[-1],
@@ -573,19 +577,40 @@ async def submit_web_profile(
         finally:
             await photo.close()
 
-    if not photo_id and not getattr(current_user, "photo", ""):
+    if not photo_id and not (
+        getattr(current_user, "photo", "")
+        or getattr(current_user, "profile_video", "")
+    ):
         return JSONResponse(
-            {"error": "validation_error", "fields": {"photo": "Add a profile photo to submit your profile."}},
+            {"error": "validation_error", "fields": {"photo": "Add a profile photo or short video to submit your profile."}},
             status_code=422,
         )
 
     if photo_id:
         photos_json = json.dumps([photo_id])
         saved_photo_admin_id = photo_admin_id
+        media_type = "photo"
+        video_id = ""
+        video_admin_id = ""
+        video_duration = 0
+    elif getattr(current_user, "profile_video", ""):
+        photos_json = "[]"
+        saved_photo_admin_id = ""
+        photo_id = ""
+        media_type = "video"
+        video_id = current_user.profile_video
+        video_admin_id = getattr(current_user, "profile_video_admin", "") or ""
+        video_duration = int(
+            getattr(current_user, "profile_video_duration", 0) or 0
+        )
     else:
         photos_json = getattr(current_user, "photos", "[]") or "[]"
         saved_photo_admin_id = getattr(current_user, "photo_admin", "") or ""
         photo_id = getattr(current_user, "photo", "") or ""
+        media_type = getattr(current_user, "profile_media_type", "photo") or "photo"
+        video_id = ""
+        video_admin_id = ""
+        video_duration = 0
 
     lat = getattr(current_user, "lat", 0) or 0
     lng = getattr(current_user, "lng", 0) or 0
@@ -603,10 +628,13 @@ async def submit_web_profile(
     db.execute(
         """UPDATE users SET name=?, age=?, gender=?, gender_self_description=?, interested_in=?,
            dating_intent=?, bio=?, city=?, lat=?, lng=?, photo=?, photo_admin=?, photos=?,
+           profile_media_type=?, profile_video=?, profile_video_admin=?,
+           profile_video_duration=?,
            terms_accepted=1, terms_version=?, is_approved=?, is_rejected=0 WHERE id=?""",
         (
             name, age, gender, gender_self_description, json.dumps(sorted(selected_preferences)),
             dating_intent, bio, city, lat, lng, photo_id, saved_photo_admin_id, photos_json,
+            media_type, video_id, video_admin_id, video_duration,
             TERMS_VERSION, approved, current_user.id,
         ),
     )
@@ -622,13 +650,27 @@ async def submit_web_profile(
             "web profile cache invalidation unavailable error_type=%s",
             type(exc).__name__,
         )
+    saved_row = db.execute(
+        f"SELECT {', '.join(USER_COLS)} FROM users WHERE id=?",
+        (current_user.id,),
+    ).fetchone()
+    if saved_row:
+        cache_remote_profiles(db, [row_to_user(saved_row)])
 
     review_notified = False
     if not approved:
         try:
             from admin_bot import send_for_review
             review_notified = await send_for_review(
-                current_user.id, name, age, gender, city, saved_photo_admin_id
+                current_user.id,
+                name,
+                age,
+                gender,
+                city,
+                saved_photo_admin_id,
+                media_type=media_type,
+                media_admin_id=video_admin_id,
+                voice_admin_id=getattr(current_user, "voice_note_admin", "") or "",
             )
         except Exception as exc:
             print(f"[WEB PROFILE] Admin review notification failed: {type(exc).__name__}")

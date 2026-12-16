@@ -1,13 +1,16 @@
-"""Photo storage helper.
-
-Uploads photos to a private Telegram storage chat so the app never has to
-hold user photos on disk. Returns a Telegram file_id that the bot can later
-send to anyone (matches, admin, etc.).
-"""
+"""Telegram Bot API storage for profile media."""
 
 import os
-import asyncio
+
 import httpx
+
+
+_MAX_STORED_MEDIA_BYTES = 20 * 1024 * 1024
+_MEDIA_METHODS = {
+    "photo": ("sendPhoto", "photo", "photo.jpg", "image/jpeg"),
+    "video": ("sendVideo", "video", "video.mp4", "video/mp4"),
+    "voice": ("sendVoice", "voice", "voice.ogg", "audio/ogg"),
+}
 
 
 def _admin_token() -> str:
@@ -19,75 +22,98 @@ def _main_token() -> str:
 
 
 def _storage_chat_id() -> str:
-    return os.getenv("TELEGRAM_STORAGE_CHAT_ID", "").strip().strip("'\"")
+    return (
+        os.getenv("TELEGRAM_STORAGE_CHAT_ID", "").strip().strip("'\"")
+        or os.getenv("ADMIN_TG_ID", "").strip().strip("'\"")
+    )
 
 
 def is_configured() -> bool:
-    return bool(_admin_token() and _storage_chat_id())
+    return bool(_admin_token() and _main_token() and _storage_chat_id())
 
 
-async def store_photo_from_file_id(bot, file_id: str) -> str:
-    """
-    Upload photo to storage channel using admin bot.
-    - Downloads photo bytes using main bot token (it owns the file_id)
-    - Re-uploads to storage channel using admin bot token
-    Returns admin bot's file_id (permanent, usable by admin bot).
-    Falls back to original file_id on any error.
-    """
+async def _store_media_from_file_id(file_id: str, media_type: str) -> str:
+    if media_type not in _MEDIA_METHODS:
+        raise ValueError("Unsupported Telegram media type.")
     admin_token = _admin_token()
     main_token = _main_token()
     chat_id = _storage_chat_id()
+    if not admin_token or not main_token or not chat_id:
+        raise RuntimeError("Telegram media storage is not configured.")
 
-    if not admin_token:
-        print("[STORAGE] ADMIN_BOT_TOKEN not set, skipping")
-        return file_id
-    if not chat_id:
-        print("[STORAGE] TELEGRAM_STORAGE_CHAT_ID not set, skipping")
-        return file_id
-    if not main_token:
-        print("[STORAGE] TELEGRAM_BOTS_KEY not set, skipping")
-        return file_id
-
-    print("[STORAGE] uploading photo to storage channel")
+    method, field, filename, content_type = _MEDIA_METHODS[media_type]
     try:
-        # Step 1: Get file path using main bot (it owns the file_id)
         async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(
-                f"https://api.telegram.org/bot{main_token}/getFile?file_id={file_id}"
+            response = await client.get(
+                f"https://api.telegram.org/bot{main_token}/getFile",
+                params={"file_id": file_id},
             )
-            data = r.json()
-            if not data.get("ok"):
-                print(f"[STORAGE] getFile failed: HTTP {r.status_code}")
-                return file_id
-            file_path = data["result"]["file_path"]
+        response.raise_for_status()
+        payload = response.json()
+        if not payload.get("ok"):
+            raise RuntimeError("Telegram could not retrieve the profile media.")
+        file_info = payload.get("result") or {}
+        if int(file_info.get("file_size") or 0) > _MAX_STORED_MEDIA_BYTES:
+            raise ValueError("Profile media exceeds the storage size limit.")
+        file_path = file_info.get("file_path")
+        if not file_path:
+            raise RuntimeError("Telegram did not return a media file path.")
 
-        # Step 2: Download photo bytes using main bot token
+        chunks = []
+        size = 0
         async with httpx.AsyncClient(timeout=30) as client:
-            dl = await client.get(
-                f"https://api.telegram.org/file/bot{main_token}/{file_path}"
-            )
-            if not dl.is_success:
-                print(f"[STORAGE] download failed: HTTP {dl.status_code}")
-                return file_id
-            photo_bytes = dl.content
-            print(f"[STORAGE] downloaded {len(photo_bytes)} bytes")
+            async with client.stream(
+                "GET",
+                f"https://api.telegram.org/file/bot{main_token}/{file_path}",
+            ) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes():
+                    size += len(chunk)
+                    if size > _MAX_STORED_MEDIA_BYTES:
+                        raise ValueError("Profile media exceeds the storage size limit.")
+                    chunks.append(chunk)
 
-        # Step 3: Upload to storage channel using admin bot token
-        async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.post(
-                f"https://api.telegram.org/bot{admin_token}/sendPhoto",
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                f"https://api.telegram.org/bot{admin_token}/{method}",
                 data={"chat_id": chat_id},
-                files={"photo": ("photo.jpg", photo_bytes, "image/jpeg")},
+                files={
+                    field: (
+                        filename,
+                        b"".join(chunks),
+                        content_type,
+                    )
+                },
             )
-            data = resp.json()
-            if data.get("ok"):
-                stored_id = data["result"]["photo"][-1]["file_id"]
-                print("[STORAGE] photo stored successfully")
-                return stored_id
-            else:
-                print(f"[STORAGE] admin bot upload failed: HTTP {resp.status_code}")
+        response.raise_for_status()
+        payload = response.json()
+        if not payload.get("ok"):
+            raise RuntimeError("Telegram could not store the profile media.")
+        media = payload.get("result") or {}
+        if media_type == "photo":
+            photos = media.get("photo") or []
+            admin_file_id = photos[-1].get("file_id") if photos else None
+        else:
+            admin_file_id = (media.get(media_type) or {}).get("file_id")
+        if not admin_file_id:
+            raise RuntimeError("Telegram did not return a stored media reference.")
+        return admin_file_id
+    except Exception as exc:
+        import logging
+        logging.getLogger("vibely.errors").error(
+            "telegram media storage failed error_type=%s",
+            type(exc).__name__,
+        )
+        raise RuntimeError("Telegram profile media storage failed.") from exc
 
-    except Exception as e:
-        print(f"[STORAGE] store_photo_from_file_id failed: {type(e).__name__}")
 
-    return file_id
+async def store_photo_from_file_id(bot, file_id: str) -> str:
+    """Return a storage-chat photo id owned by the admin bot when available."""
+    return await _store_media_from_file_id(file_id, "photo")
+
+
+async def store_media_from_file_id(file_id: str, media_type: str) -> str:
+    """Store a Telegram video or voice note and return its admin-bot file id."""
+    if media_type not in {"video", "voice"}:
+        raise ValueError("Only videos and voice notes use this storage helper.")
+    return await _store_media_from_file_id(file_id, media_type)
