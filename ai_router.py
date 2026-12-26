@@ -16,6 +16,69 @@ _MODEL_CACHE_LOCK = threading.Lock()
 _MAX_MODELS_PER_PROVIDER = 2
 _MAX_PROVIDER_SECONDS = 12
 _MAX_QUESTION_PROVIDER_SECONDS = 22
+_MAX_REENGAGEMENT_PROVIDER_SECONDS = 22
+_UNSAFE_REENGAGEMENT_PHRASES = (
+    "new like",
+    "new match",
+    "someone is waiting",
+    "waiting for you",
+    "someone likes you",
+    "you've been liked",
+    "last chance",
+    "limited time",
+    "hurry",
+    "nuevo like",
+    "nuevo match",
+    "nueva coincidencia",
+    "te espera",
+    "última oportunidad",
+    "новый лайк",
+    "новый мэтч",
+    "вас жд",
+    "последний шанс",
+    "नया लाइक",
+    "नया मैच",
+    "इंतज़ार कर रहा",
+    "आखिरी मौका",
+    "إعجاب جديد",
+    "تطابق جديد",
+    "بانتظارك",
+    "آخر فرصة",
+    "like baru",
+    "match baru",
+    "menunggumu",
+    "kesempatan terakhir",
+    "nouveau like",
+    "nouveau match",
+    "vous attend",
+    "dernière chance",
+    "neues like",
+    "neues match",
+    "wartet auf dich",
+    "letzte chance",
+    "yeni beğeni",
+    "yeni eşleşme",
+    "seni bekliyor",
+    "son şans",
+    "novo like",
+    "novo match",
+    "esperando por você",
+    "última chance",
+    "新的喜欢",
+    "新匹配",
+    "等着你",
+    "最后机会",
+    "새로운 좋아요",
+    "새 매칭",
+    "마지막 기회",
+    "新しいいいね",
+    "新しいマッチ",
+    "最後のチャンス",
+    "nuovo like",
+    "nuovo match",
+    "ti aspetta",
+    "ultima occasione",
+)
 
 _MULTILINGUAL_HINTS = (
     "qwen",
@@ -481,6 +544,34 @@ def _parse_vibe_question(content):
     return {key: value.strip() for key, value in question.items()}
 
 
+def _parse_reengagement_message(content):
+    start, end = content.find("{"), content.rfind("}") + 1
+    if start < 0 or end <= start:
+        raise ValueError("AI response did not contain JSON")
+    result = json.loads(content[start:end])
+    message = result.get("message")
+    if (
+        not isinstance(message, str)
+        or not message.strip()
+        or len(message.strip()) > 280
+        or "\n" in message
+        or "\r" in message
+        or any(marker in message for marker in ("<", ">", "`"))
+        or re.search(
+            r"(?:https?://|www\.|t\.me/|\[[^\]]+\]\([^)]+\)|"
+            r"(?:^|\s)/(?:start|browse|engagement)\b)",
+            message,
+            re.I,
+        )
+        or any(
+            phrase in message.casefold()
+            for phrase in _UNSAFE_REENGAGEMENT_PHRASES
+        )
+    ):
+        raise ValueError("AI response did not contain a safe short message")
+    return message.strip()
+
+
 async def _evaluate_provider(client, provider, request_messages, signal):
     discovered = await _discover_models(client, provider)
     models = _model_candidates(provider, discovered)
@@ -638,6 +729,136 @@ async def generate_vibe_question(language, canonical_question, *, env=None):
             except Exception as exc:
                 _LOGGER.warning(
                     "vibe question provider failed provider=%s error_type=%s",
+                    provider.name,
+                    type(exc).__name__,
+                )
+    return None
+
+
+async def _generate_reengagement_provider(client, provider, request_messages):
+    discovered = await _discover_models(client, provider)
+    models = _model_candidates(provider, discovered)
+    for model in models[:_MAX_MODELS_PER_PROVIDER]:
+        headers = {"Content-Type": "application/json"}
+        if provider.api_key:
+            headers["Authorization"] = f"Bearer {provider.api_key}"
+        if provider.kind == "workers_ai":
+            url = f"{provider.base_url}/ai/run/{model}"
+            body = {
+                "messages": request_messages,
+                "temperature": 0.8,
+                "max_tokens": 160,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+        elif provider.kind == "worker":
+            url = provider.base_url
+            body = {
+                "model": model,
+                "messages": request_messages,
+                "temperature": 0.8,
+                "max_tokens": 160,
+            }
+        else:
+            url = f"{provider.base_url}/chat/completions"
+            body = {
+                "model": model,
+                "messages": request_messages,
+                "temperature": 0.8,
+                "max_tokens": 160,
+            }
+        try:
+            response = await client.post(url, headers=headers, json=body)
+            response.raise_for_status()
+            return _parse_reengagement_message(_response_text(response.json())), model
+        except Exception as exc:
+            _LOGGER.warning(
+                "AI re-engagement generation failed provider=%s error_type=%s",
+                provider.name,
+                type(exc).__name__,
+            )
+    return None, None
+
+
+async def generate_reengagement_message(
+    language,
+    delivery_date,
+    delivery_slot,
+    *,
+    creative_seed,
+    env=None,
+):
+    if (
+        not isinstance(language, str)
+        or not language.strip()
+        or not isinstance(delivery_date, str)
+        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", delivery_date)
+        or delivery_slot not in {"morning", "evening"}
+        or not isinstance(creative_seed, str)
+        or not creative_seed.strip()
+    ):
+        return None
+    providers = configured_providers(env)
+    if not providers:
+        return None
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Create exactly one original, warm, respectful, optional "
+                "open-ended question for an adult dating and connection app. "
+                "Ask only about everyday interests or how someone likes to "
+                "connect. The message has a separate Browse button, so output "
+                "only the question, with no CTA or other statement. Make the "
+                "wording fresh for this delivery; do not use a fixed question "
+                "bank or a canned template. Keep it under 240 characters, in "
+                "the requested language, as one line. Never claim or imply "
+                "that the recipient has a new like, match, message, or someone "
+                "waiting. Do not use urgency, guilt, fear of missing out, "
+                "sexual content, religious assumptions, sensitive personal "
+                "questions, names, private facts, links, commands, HTML, or "
+                "markdown. Do not request contact details. Return only JSON "
+                "with one string field named message."
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps(
+                {
+                    "language": language.strip()[:80],
+                    "date": delivery_date,
+                    "delivery_window": delivery_slot,
+                    "creative_seed": creative_seed[:80],
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+        },
+    ]
+    import httpx
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(12.0, connect=2.0),
+        trust_env=False,
+    ) as client:
+        for provider in providers:
+            try:
+                message, model = await asyncio.wait_for(
+                    _generate_reengagement_provider(
+                        client, provider, messages
+                    ),
+                    timeout=_MAX_REENGAGEMENT_PROVIDER_SECONDS,
+                )
+                if message:
+                    _LOGGER.info(
+                        "AI re-engagement generated provider=%s model=%s",
+                        provider.name,
+                        model,
+                    )
+                    return message
+            except Exception as exc:
+                _LOGGER.warning(
+                    "AI re-engagement provider failed provider=%s error_type=%s",
                     provider.name,
                     type(exc).__name__,
                 )

@@ -10,7 +10,7 @@ from product import TERMS_VERSION
 
 
 class TelegramBotUxTests(unittest.IsolatedAsyncioTestCase):
-    async def test_approved_start_shows_only_quick_actions_without_prefetch(self):
+    async def test_approved_start_shows_quick_actions_and_reminder_opt_in(self):
         user = SimpleNamespace(
             id=5,
             name="Riya",
@@ -62,7 +62,10 @@ class TelegramBotUxTests(unittest.IsolatedAsyncioTestCase):
             ].inline_keyboard
             for button in row
         ]
-        self.assertEqual(callbacks, ["next", "cmd:profile", "cmd:matches"])
+        self.assertEqual(
+            callbacks,
+            ["next", "cmd:profile", "cmd:matches", "engagement:on"],
+        )
 
     async def test_next_callback_double_tap_runs_search_once(self):
         query = SimpleNamespace(

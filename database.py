@@ -510,6 +510,7 @@ def init_db():
             social_handle TEXT DEFAULT '',
             telegram_id TEXT UNIQUE,
             language TEXT DEFAULT 'en',
+            reengagement_opt_in INTEGER DEFAULT 0,
             is_premium INTEGER DEFAULT 0,
             premium_until TEXT DEFAULT '',
             is_approved INTEGER DEFAULT 0,
@@ -728,6 +729,28 @@ def init_db():
             status TEXT NOT NULL DEFAULT 'sending',
             PRIMARY KEY (update_id, telegram_id)
         )""",
+        """CREATE TABLE IF NOT EXISTS reengagement_messages (
+            delivery_date TEXT NOT NULL,
+            delivery_slot TEXT NOT NULL,
+            language TEXT NOT NULL,
+            message TEXT NOT NULL,
+            created_at TEXT DEFAULT (datetime('now')),
+            PRIMARY KEY (delivery_date, delivery_slot, language)
+        )""",
+        """CREATE TABLE IF NOT EXISTS reengagement_deliveries (
+            user_id INTEGER NOT NULL,
+            delivery_date TEXT NOT NULL,
+            delivery_slot TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'sending',
+            attempts INTEGER NOT NULL DEFAULT 1,
+            lease_token TEXT NOT NULL DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now')),
+            sent_at TEXT DEFAULT '',
+            PRIMARY KEY (user_id, delivery_date, delivery_slot)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_reengagement_status_updated "
+        "ON reengagement_deliveries(status, updated_at)",
         "CREATE INDEX IF NOT EXISTS idx_user_blocks_blocker ON user_blocks(blocker_id)",
         "CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked ON user_blocks(blocked_id)",
         "CREATE INDEX IF NOT EXISTS idx_user_views_viewed ON user_views(viewed_id)",
@@ -874,6 +897,7 @@ def init_db():
         "ALTER TABLE users ADD COLUMN voice_note TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN voice_note_admin TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN last_active TEXT DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN reengagement_opt_in INTEGER DEFAULT 0",
         "ALTER TABLE users ADD COLUMN swipe_bonus_remaining INTEGER DEFAULT 0",
         "ALTER TABLE likes ADD COLUMN quota_exempt INTEGER DEFAULT 0",
         "ALTER TABLE skips ADD COLUMN skip_event_id TEXT DEFAULT ''",
@@ -902,6 +926,17 @@ def init_db():
     except Exception as e:
         _ERROR_LOGGER.warning(
             "database index creation deferred index=idx_users_last_active error_type=%s",
+            type(e).__name__,
+        )
+
+    try:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_reengagement "
+            "ON users(reengagement_opt_in, is_blocked, is_rejected, terms_accepted)"
+        )
+    except Exception as e:
+        _ERROR_LOGGER.warning(
+            "database index creation deferred index=idx_users_reengagement error_type=%s",
             type(e).__name__,
         )
 
@@ -1046,6 +1081,7 @@ USER_COLS = [
     "voice_note",
     "voice_note_admin",
     "last_active",
+    "reengagement_opt_in",
     ]
 USER_SELECT = ", ".join(USER_COLS)
 

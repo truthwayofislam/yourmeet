@@ -108,6 +108,7 @@ async def lifespan(app: FastAPI):
                 BotCommand("boost", "Boost with Stars or Premium"),
                 BotCommand("block", "Block a user"),
                 BotCommand("filters", "Set age/distance filters"),
+                BotCommand("engagement", "Manage optional AI prompts"),
                 BotCommand("editprofile", "Edit your profile"),
                 BotCommand("delete", "Delete your account"),
                 BotCommand("confirmdelete", "Confirm account deletion"),
@@ -176,6 +177,21 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(_notify_chat_extensions, "interval", minutes=1, misfire_grace_time=120, max_instances=1)
     scheduler.add_job(_notify_missed_chats, "interval", minutes=1, misfire_grace_time=120, max_instances=1)
     scheduler.add_job(_expire_premium, "interval", hours=1, misfire_grace_time=600, max_instances=1)
+    scheduler.add_job(
+        _run_reengagement_notifications,
+        "interval",
+        minutes=10,
+        misfire_grace_time=600,
+        max_instances=1,
+    )
+    scheduler.add_job(
+        _cleanup_reengagement_history,
+        "cron",
+        hour=3,
+        timezone="UTC",
+        misfire_grace_time=21_600,
+        max_instances=1,
+    )
     if _FEATURE_STORE_READY:
         scheduler.add_job(
             _sync_feature_outbox,
@@ -293,6 +309,39 @@ async def _expire_premium():
         get_error_logger().error(
             "scheduled premium expiry failed error_type=%s",
             type(e).__name__,
+        )
+
+
+async def _run_reengagement_notifications():
+    if not bot_app:
+        return
+    try:
+        from reengagement import run_due_reengagement
+
+        counts = await run_due_reengagement(bot_app.bot)
+        if counts["sent"] or counts["failed"]:
+            get_operations_logger().info(
+                "AI re-engagement run sent=%s failed=%s skipped=%s",
+                counts["sent"],
+                counts["failed"],
+                counts["skipped"],
+            )
+    except Exception as exc:
+        get_error_logger().error(
+            "scheduled AI re-engagement failed error_type=%s",
+            type(exc).__name__,
+        )
+
+
+async def _cleanup_reengagement_history():
+    try:
+        from reengagement import cleanup_reengagement_history
+
+        await asyncio.to_thread(cleanup_reengagement_history)
+    except Exception as exc:
+        get_error_logger().error(
+            "AI re-engagement history cleanup failed error_type=%s",
+            type(exc).__name__,
         )
 
 

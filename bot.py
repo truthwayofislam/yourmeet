@@ -140,9 +140,13 @@ def build_bot() -> Application:
     app.add_handler(CommandHandler("likes", cmd_likes, filters=PRIV))
     app.add_handler(CommandHandler("block", cmd_block, filters=PRIV))
     app.add_handler(CommandHandler("filters", cmd_filters, filters=PRIV))
+    app.add_handler(CommandHandler("engagement", cmd_engagement, filters=PRIV))
     app.add_handler(PrivateCallbackQueryHandler(cb_language, pattern=r"^lang:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_buy, pattern=r"^buy:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_filter, pattern=r"^filter:"))
+    app.add_handler(PrivateCallbackQueryHandler(
+        cb_engagement, pattern=r"^engagement:(?:on|off)$"
+    ))
     app.add_handler(PrivateCallbackQueryHandler(cb_vibe, pattern=r"^vibe:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_report, pattern=r"^report:\d+$"))
     app.add_handler(PrivateCallbackQueryHandler(cb_report_reason, pattern=r"^reportreason:"))
@@ -459,6 +463,20 @@ def _main_keyboard():
     )
 
 
+def _reengagement_toggle_keyboard(language, enabled):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            s(
+                language,
+                "engagement_stop_button"
+                if enabled
+                else "engagement_enable_button",
+            ),
+            callback_data="engagement:off" if enabled else "engagement:on",
+        )
+    ]])
+
+
 def _browse_keyboard(
     target_id: int,
     super_left: int,
@@ -554,12 +572,19 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             terms_url=f"{APP_URL}/terms",
             privacy_url=f"{APP_URL}/privacy",
         )
-        keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                s(lang, "terms_accept_button"),
-                callback_data="terms:accept",
-            ),
-        ]])
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    s(lang, "terms_accept_button"),
+                    callback_data="terms:accept",
+                ),
+            ],
+            _reengagement_toggle_keyboard(
+                lang,
+                bool(getattr(user, "reengagement_opt_in", 0)),
+            ).inline_keyboard[0],
+        ])
+        text += "\n\n" + s(lang, "engagement_opt_in_hint")
         await _cleanup_chat(ctx, update.effective_chat.id)
         sent = await update.message.reply_text(text, parse_mode="HTML",
                                         reply_markup=keyboard,
@@ -578,7 +603,11 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ):
         m = await update.message.reply_text(
             s(lang, "setup_name_prompt"),
-            parse_mode="HTML"
+            parse_mode="HTML",
+            reply_markup=_reengagement_toggle_keyboard(
+                lang,
+                bool(getattr(user, "reengagement_opt_in", 0)),
+            ),
         )
         _save_setup_data(tg_id, msg_id=m.message_id)
         await _track_bot_message(ctx, m.message_id)
@@ -592,6 +621,10 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🔍 Browse", callback_data="next")],
             [InlineKeyboardButton("👤 My Profile", callback_data="cmd:profile")],
             [InlineKeyboardButton("💕 Matches", callback_data="cmd:matches")],
+            *_reengagement_toggle_keyboard(
+                lang,
+                bool(getattr(user, "reengagement_opt_in", 0)),
+            ).inline_keyboard,
         ])
     else:
         text = s(lang, "welcome")
@@ -608,6 +641,10 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 InlineKeyboardButton("👑 Premium", callback_data="cmd:premium"),
                 InlineKeyboardButton("📖 Commands", callback_data="cmd:help"),
             ],
+            *_reengagement_toggle_keyboard(
+                lang,
+                bool(getattr(user, "reengagement_opt_in", 0)),
+            ).inline_keyboard,
         ])
     sent = await update.message.reply_text(
         text,
@@ -675,12 +712,18 @@ async def cb_onboarding_language(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
     db.commit()
     db.close()
 
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            s(lang, "terms_accept_button"),
-            callback_data="terms:accept",
-        ),
-    ]])
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                s(lang, "terms_accept_button"),
+                callback_data="terms:accept",
+            ),
+        ],
+        _reengagement_toggle_keyboard(
+            lang,
+            False,
+        ).inline_keyboard[0],
+    ])
     await query.edit_message_text(
         s(
             lang,
@@ -688,7 +731,7 @@ async def cb_onboarding_language(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
             app_name=APP_NAME,
             terms_url=f"{APP_URL}/terms",
             privacy_url=f"{APP_URL}/privacy",
-        ),
+        ) + "\n\n" + s(lang, "engagement_opt_in_hint"),
         parse_mode="HTML",
         reply_markup=keyboard,
     )
@@ -3216,17 +3259,97 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
     await _cleanup_chat(ctx, update.effective_chat.id)
+    user = _get_user(str(update.effective_user.id))
+    lang = (user.language if user else _lang(update)) or "en"
     sent = await update.message.reply_text(
         f"📖 <b>{APP_NAME} Commands</b>\n\n"
         "/profile — View your profile\n"
         "/matches — Your meaningful connections\n"
         "/premium — Community support and visibility\n\n"
+        f"{s(lang, 'engagement_help')}\n\n"
         "Tap a button below, or type any command.",
         parse_mode="HTML",
         reply_markup=_main_keyboard(),
     )
     ctx.user_data["last_keyboard_msg_id"] = sent.message_id
     await _track_bot_message(ctx, sent.message_id)
+
+
+def _set_reengagement_opt_in(telegram_id, enabled):
+    from database import get_conn
+
+    db = get_conn()
+    try:
+        row = db.execute(
+            "SELECT id FROM users WHERE telegram_id=?",
+            (str(telegram_id),),
+        ).fetchone()
+        if not row:
+            return False
+        db.execute(
+            "UPDATE users SET reengagement_opt_in=? WHERE id=?",
+            (int(enabled), row[0]),
+        )
+        db.commit()
+        return True
+    finally:
+        db.close()
+
+
+async def cmd_engagement(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = _get_user(str(update.effective_user.id))
+    language = (user.language if user else _lang(update)) or "en"
+    if not user:
+        await update.message.reply_text(s(language, "no_profile"))
+        return
+
+    args = [arg.casefold() for arg in (ctx.args or [])]
+    if args in (["on"], ["off"]):
+        enabled = args == ["on"]
+        _set_reengagement_opt_in(
+            update.effective_user.id,
+            enabled,
+        )
+        await update.message.reply_text(
+            s(
+                language,
+                "engagement_enabled" if enabled else "engagement_disabled",
+            )
+        )
+        return
+
+    enabled = bool(getattr(user, "reengagement_opt_in", 0))
+    await update.message.reply_text(
+        s(
+            language,
+            "engagement_status_enabled"
+            if enabled
+            else "engagement_status_disabled",
+        )
+        + "\n\n"
+        + s(language, "engagement_usage")
+    )
+
+
+async def cb_engagement(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    action = query.data.rsplit(":", 1)[-1]
+    enabled = action == "on"
+    user = _get_user(str(update.effective_user.id))
+    language = (user.language if user else _lang(update)) or "en"
+    if not user or not _set_reengagement_opt_in(
+        update.effective_user.id,
+        enabled,
+    ):
+        await query.answer(s(language, "no_profile"), show_alert=True)
+        return
+    await query.answer(
+        s(
+            language,
+            "engagement_enabled" if enabled else "engagement_disabled",
+        ),
+        show_alert=True,
+    )
 
 
 async def cmd_delete(update: Update, ctx: ContextTypes.DEFAULT_TYPE):

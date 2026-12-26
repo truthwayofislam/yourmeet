@@ -114,6 +114,20 @@ class VibeQuestionClient(MockProviderClient):
         raise AssertionError("Unexpected provider completion request")
 
 
+class ReengagementClient(MockProviderClient):
+    async def post(self, url, headers, json):
+        type(self).calls.append((url, headers, json, self.trust_env))
+        return MockResponse({
+            "choices": [{
+                "message": {
+                    "content": jsonlib.dumps({
+                        "message": "किस छोटी-सी बात से आपका दिन बेहतर बनता है?"
+                    })
+                }
+            }]
+        })
+
+
 class AIRouterTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         ai_router.clear_model_cache()
@@ -334,6 +348,53 @@ class AIRouterTests(unittest.IsolatedAsyncioTestCase):
         sent = str(VibeQuestionClient.calls[0][2])
         self.assertIn("Hindi", sent)
         self.assertNotIn("groq-secret", sent)
+
+    async def test_generates_safe_reengagement_copy_without_user_data_or_question_bank(self):
+        with patch("httpx.AsyncClient", ReengagementClient):
+            message = await ai_router.generate_reengagement_message(
+                "Hindi",
+                "2026-12-26",
+                "morning",
+                creative_seed="unique-run-seed",
+                env={
+                    "GROQ_API_KEY": "groq-secret",
+                    "GROQ_BASE_URL": "https://groq.test/v1",
+                },
+            )
+
+        self.assertEqual(
+            message,
+            "किस छोटी-सी बात से आपका दिन बेहतर बनता है?",
+        )
+        request = ReengagementClient.calls[0][2]
+        self.assertEqual(request["temperature"], 0.8)
+        payload = jsonlib.loads(request["messages"][1]["content"])
+        self.assertEqual(
+            set(payload),
+            {"language", "date", "delivery_window", "creative_seed"},
+        )
+        self.assertIn("fixed question bank", request["messages"][0]["content"])
+        self.assertNotIn("groq-secret", str(request))
+        self.assertNotIn("user_id", str(payload))
+
+    def test_reengagement_message_parser_rejects_links_and_markup(self):
+        self.assertEqual(
+            ai_router._parse_reengagement_message(
+                '{"message":"What little thing makes your day brighter?"}'
+            ),
+            "What little thing makes your day brighter?",
+        )
+        for unsafe in (
+            '{"message":"Visit https://example.com"}',
+            '{"message":"<b>New match!</b>"}',
+            '{"message":"Use /start"}',
+            '{"message":"Someone is waiting for you!"}',
+            '{"message":"Te espera una nueva coincidencia"}',
+            '{"message":"' + ("x" * 281) + '"}',
+        ):
+            with self.subTest(unsafe=unsafe[:30]):
+                with self.assertRaises(ValueError):
+                    ai_router._parse_reengagement_message(unsafe)
 
     async def test_reporter_misuse_requires_high_confidence_and_explicit_flag(self):
         self.assertEqual(

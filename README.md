@@ -57,6 +57,21 @@ profile setup, and authenticated account features.
   post-match vibe compatibility. Versioned compatibility results are cached for
   up to one hour.
 
+### Opt-in AI re-engagement
+
+- Members can opt in from onboarding or use `/engagement on`; `/engagement off`
+  and the stop button on every reminder turn it off immediately.
+- Only users who accepted the terms, opted in, and have been inactive for at
+  least 24 hours are eligible. Delivery is capped at two messages per day in
+  the 10:00 and 18:00 UTC windows, with duplicate protection and bounded retry.
+- Each language/window gets an AI-generated, original connection question
+  under a strict system prompt, with separate Browse and Stop buttons. No fixed
+  question bank or canned fallback is used. A generated question is shared
+  with eligible members using the same language during that delivery window;
+  invalid output or unavailable AI providers cause that delivery to be skipped.
+- The AI receives only the language, date, delivery window, and a random seed;
+  it does not receive profile data or make claims about likes or matches.
+
 ### Chats and feedback
 
 - A mutual match can start a private, text-based Telegram chat. Free chats last
@@ -132,6 +147,7 @@ Commands are handled in private chats. The user bot supports:
 | `/browse`, `/matches` | Discover profiles and view matches |
 | `/filters <min_age> <max_age> <km>` | Set discovery age and distance filters |
 | `/language` | Change the bot language |
+| `/engagement [on|off]` | Manage optional AI-generated re-engagement prompts |
 | `/likes` | View incoming likes or reveal an individual like |
 | `/boost` | Activate a Premium or Stars visibility boost |
 | `/mystery` | Manage Premium Mystery Mode |
@@ -210,7 +226,7 @@ bounded batches (up to 25 events) when Turso is available.
 
 ### Optional AI provider configuration
 
-The feedback and question-localization router prioritizes configured providers
+The feedback, vibe-question localization, and opt-in re-engagement router prioritizes configured providers
 in this order: Cloudflare, Groq, then OpenRouter. It discovers model lists where
 supported and uses vetted/configured multilingual-capable fallbacks. A provider
 or model failure, timeout, or rate limit causes the router to try another
