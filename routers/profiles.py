@@ -1,6 +1,5 @@
 import json
 import logging
-import math
 import os
 import httpx
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
@@ -22,7 +21,10 @@ from matching import (
     PREFERENCE_CODES,
     candidate_accepts_age,
     cached_discovery_rows,
+    discovery_filters_enabled,
     discovery_rank,
+    has_location_coordinates,
+    haversine_distance_km,
     interest_overlap_count,
     is_compatible,
     parse_discovery_filters,
@@ -84,15 +86,7 @@ async def _geocode_city(city: str) -> tuple[float, float] | None:
 
 
 def _haversine(lat1, lng1, lat2, lng2):
-    """Distance in km between two lat/lng points."""
-    if not lat1 or not lng1 or not lat2 or not lng2:
-        return 0.0
-    r = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dl = math.radians(lng2 - lng1)
-    a = math.sin(dphi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(math.sqrt(a))
+    return haversine_distance_km(lat1, lng1, lat2, lng2)
 
 
 def _reset_swipes_if_needed(db, user):
@@ -136,9 +130,12 @@ def _get_feed(db, user, limit=10):
         ))
         placeholders = ",".join("?" * len(excluded))
         # Optional user filters
-        min_age = getattr(user, "min_age", 0) or 0
-        max_age = getattr(user, "max_age", 0) or 0
-        max_distance = getattr(user, "max_distance", 0) or 0
+        filters_enabled = discovery_filters_enabled(db)
+        min_age = (getattr(user, "min_age", 0) or 0) if filters_enabled else 0
+        max_age = (getattr(user, "max_age", 0) or 0) if filters_enabled else 0
+        max_distance = (
+            (getattr(user, "max_distance", 0) or 0) if filters_enabled else 0
+        )
         age_sql = "AND age >= 18"
         age_params = ()
         if min_age and max_age:
@@ -253,13 +250,23 @@ def _get_feed(db, user, limit=10):
                 getattr(u, "interested_in", ""),
             ):
                 continue
-            if not candidate_accepts_age(
+            if filters_enabled and not candidate_accepts_age(
                 user.age,
                 getattr(u, "min_age", 0),
                 getattr(u, "max_age", 0),
             ):
                 continue
-            if max_distance and getattr(user, "lat", 0) and getattr(u, "lat", 0):
+            coordinates = (
+                getattr(user, "lat", None),
+                getattr(user, "lng", None),
+                getattr(u, "lat", None),
+                getattr(u, "lng", None),
+            )
+            if (
+                max_distance
+                and has_location_coordinates(*coordinates[:2])
+                and has_location_coordinates(*coordinates[2:])
+            ):
                 d = _haversine(user.lat, user.lng, u.lat, u.lng)
                 if d > max_distance:
                     continue
@@ -612,16 +619,16 @@ async def submit_web_profile(
         video_admin_id = ""
         video_duration = 0
 
-    lat = getattr(current_user, "lat", 0) or 0
-    lng = getattr(current_user, "lng", 0) or 0
-    location_resolved = bool(lat and lng)
+    lat = getattr(current_user, "lat", None)
+    lng = getattr(current_user, "lng", None)
+    location_resolved = has_location_coordinates(lat, lng)
     if city != (getattr(current_user, "city", "") or "") or not location_resolved:
         coordinates = await _geocode_city(city)
-        if coordinates:
+        if coordinates and has_location_coordinates(*coordinates):
             lat, lng = coordinates
             location_resolved = True
         else:
-            lat, lng = 0, 0
+            lat, lng = None, None
             location_resolved = False
 
     approved = 0 if current_user.is_rejected else int(bool(current_user.is_approved))

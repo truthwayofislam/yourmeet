@@ -26,7 +26,11 @@ profile setup, and authenticated account features.
 ### Discovery and matching
 
 - `/browse` presents approved profiles that satisfy reciprocal gender and age
-  preferences, account visibility, block, and other eligibility checks.
+  preferences, account visibility, block, and other eligibility checks. Until
+  there are more than 15,000 approved adult profiles, saved age and distance
+  filters are relaxed to help members discover people; adult eligibility,
+  mutual gender preferences, approvals, blocks, and prior interactions remain
+  enforced. Above that threshold, age and distance preferences apply normally.
 - Members can like, send one 40-character `Message + Like` intro, Super Like,
   or skip profiles. Intros reject usernames, links, phone numbers, and contact
   details; repeated intros to the same profile are prevented in the database.

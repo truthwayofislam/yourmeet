@@ -15,9 +15,13 @@ from textsafe import esc
 import ratelimit
 from matching import (
     GENDER_CODES,
+    DISCOVERY_RULES_VERSION,
     candidate_accepts_age,
     cached_discovery_rows,
+    discovery_filters_enabled,
     discovery_rank,
+    has_location_coordinates,
+    haversine_distance_km,
     interest_overlap_count,
     is_compatible,
     parse_discovery_filters,
@@ -1392,7 +1396,7 @@ async def _finish_profile_setup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await _track_bot_message(ctx, sent.message_id)
         return ConversationHandler.END
 
-    lat, lng = 0.0, 0.0
+    lat, lng = None, None
     try:
         import httpx
         async with httpx.AsyncClient(timeout=10) as client:
@@ -1404,7 +1408,9 @@ async def _finish_profile_setup(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if resp.status_code == 200:
                 dd = resp.json()
                 if dd:
-                    lat, lng = float(dd[0]["lat"]), float(dd[0]["lon"])
+                    coordinates = (float(dd[0]["lat"]), float(dd[0]["lon"]))
+                    if has_location_coordinates(*coordinates):
+                        lat, lng = coordinates
     except Exception:
         pass
 
@@ -1635,6 +1641,7 @@ def _discover_candidate_profiles(db, user, limit=10):
     from vibe_matching import cached_compatibility
 
     cols = ", ".join(USER_COLS)
+    filters_enabled = discovery_filters_enabled(db)
     cached_profiles = (
         get_cached_profiles(limit=1_000)
         if getattr(db, "_use_turso", False)
@@ -1653,8 +1660,8 @@ def _discover_candidate_profiles(db, user, limit=10):
         | {user.id}
     ))
     placeholders = ",".join("?" * len(excluded))
-    min_age = getattr(user, "min_age", 0) or 0
-    max_age = getattr(user, "max_age", 0) or 0
+    min_age = (getattr(user, "min_age", 0) or 0) if filters_enabled else 0
+    max_age = (getattr(user, "max_age", 0) or 0) if filters_enabled else 0
     age_sql = "AND age>=18"
     age_params = ()
     if min_age and max_age:
@@ -1759,24 +1766,23 @@ def _discover_candidate_profiles(db, user, limit=10):
             getattr(candidate, "interested_in", ""),
         ):
             continue
-        if not candidate_accepts_age(
+        if filters_enabled and not candidate_accepts_age(
             user.age,
             getattr(candidate, "min_age", 0),
             getattr(candidate, "max_age", 0),
         ):
             continue
-        max_distance = getattr(user, "max_distance", 0) or 0
-        if max_distance and getattr(user, "lat", 0) and getattr(candidate, "lat", 0):
-            import math
-            lat1, lng1 = user.lat, user.lng
-            lat2, lng2 = candidate.lat, candidate.lng
-            p1, p2 = math.radians(lat1), math.radians(lat2)
-            a = (
-                math.sin((p2 - p1) / 2) ** 2
-                + math.cos(p1) * math.cos(p2)
-                * math.sin(math.radians(lng2 - lng1) / 2) ** 2
-            )
-            if 2 * 6371.0 * math.asin(math.sqrt(a)) > max_distance:
+        max_distance = (
+            (getattr(user, "max_distance", 0) or 0) if filters_enabled else 0
+        )
+        if (
+            max_distance
+            and has_location_coordinates(user.lat, user.lng)
+            and has_location_coordinates(candidate.lat, candidate.lng)
+        ):
+            if haversine_distance_km(
+                user.lat, user.lng, candidate.lat, candidate.lng
+            ) > max_distance:
                 continue
         score = (
             cached_compatibility(store, user.id, candidate.id)[0]
@@ -1815,12 +1821,12 @@ def _candidate_cache_record(profile):
 
 
 def _prefetch_candidates(user):
-    from vibe_matching import VIBE_RULES_VERSION
-
     store = _feature_store()
     if store.initialized:
         try:
-            cached = store.get_candidate_cache(user.id, VIBE_RULES_VERSION)
+            cached = store.get_candidate_cache(
+                user.id, DISCOVERY_RULES_VERSION
+            )
             if cached:
                 return cached
         except Exception as exc:
@@ -1847,7 +1853,7 @@ def _prefetch_candidates(user):
             user.id,
             records,
             ttl_seconds=300,
-            rules_version=VIBE_RULES_VERSION,
+            rules_version=DISCOVERY_RULES_VERSION,
         )
     except Exception as exc:
         _ERROR_LOGGER.error(
@@ -1905,26 +1911,30 @@ def _load_candidate_for_delivery(db, user_id, candidate_id):
         getattr(candidate, "interested_in", ""),
     ):
         return viewer, None
-    if not candidate_accepts_age(
-        candidate.age,
-        getattr(viewer, "min_age", 0),
-        getattr(viewer, "max_age", 0),
-    ) or not candidate_accepts_age(
-        viewer.age,
-        getattr(candidate, "min_age", 0),
-        getattr(candidate, "max_age", 0),
+    filters_enabled = discovery_filters_enabled(db)
+    if filters_enabled and (
+        not candidate_accepts_age(
+            candidate.age,
+            getattr(viewer, "min_age", 0),
+            getattr(viewer, "max_age", 0),
+        ) or not candidate_accepts_age(
+            viewer.age,
+            getattr(candidate, "min_age", 0),
+            getattr(candidate, "max_age", 0),
+        )
     ):
         return viewer, None
-    max_distance = getattr(viewer, "max_distance", 0) or 0
-    if max_distance and viewer.lat and candidate.lat:
-        import math
-        p1, p2 = math.radians(viewer.lat), math.radians(candidate.lat)
-        a = (
-            math.sin((p2 - p1) / 2) ** 2
-            + math.cos(p1) * math.cos(p2)
-            * math.sin(math.radians(candidate.lng - viewer.lng) / 2) ** 2
-        )
-        if 2 * 6371.0 * math.asin(math.sqrt(a)) > max_distance:
+    max_distance = (
+        (getattr(viewer, "max_distance", 0) or 0) if filters_enabled else 0
+    )
+    if (
+        max_distance
+        and has_location_coordinates(viewer.lat, viewer.lng)
+        and has_location_coordinates(candidate.lat, candidate.lng)
+    ):
+        if haversine_distance_km(
+            viewer.lat, viewer.lng, candidate.lat, candidate.lng
+        ) > max_distance:
             return viewer, None
     return viewer, candidate
 
@@ -1990,7 +2000,6 @@ async def _send_next_profile(
     if force_profile_id:
         user, profile = _load_candidate_for_delivery(db, user.id, force_profile_id)
     else:
-        from vibe_matching import VIBE_RULES_VERSION
         store = _feature_store()
         for refresh_attempt in range(2):
             records = _prefetch_candidates(user)
@@ -1998,7 +2007,7 @@ async def _send_next_profile(
                 try:
                     while True:
                         record = store.pop_candidate_cache(
-                            user.id, VIBE_RULES_VERSION
+                            user.id, DISCOVERY_RULES_VERSION
                         )
                         if record is None:
                             break
@@ -2761,16 +2770,23 @@ async def _do_like(
                 db.rollback()
                 db.close()
                 return "unavailable"
-            from matching import candidate_accepts_age, is_compatible
-            if (
-                not is_compatible(
-                    viewer[2], viewer[3], target_profile[2], target_profile[3]
-                )
-                or not candidate_accepts_age(
-                    target_profile[1], viewer[4], viewer[5]
-                )
-                or not candidate_accepts_age(
-                    viewer[1], target_profile[4], target_profile[5]
+            from matching import (
+                candidate_accepts_age,
+                discovery_filters_enabled,
+                is_compatible,
+            )
+            filters_enabled = discovery_filters_enabled(db)
+            if not is_compatible(
+                viewer[2], viewer[3], target_profile[2], target_profile[3]
+            ) or (
+                filters_enabled
+                and (
+                    not candidate_accepts_age(
+                        target_profile[1], viewer[4], viewer[5]
+                    )
+                    or not candidate_accepts_age(
+                        viewer[1], target_profile[4], target_profile[5]
+                    )
                 )
             ):
                 db.rollback()

@@ -4,11 +4,12 @@ import secrets
 import sqlite3
 import unittest
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 os.environ.setdefault("SECRET_KEY", secrets.token_hex(32))
 
 from database import USER_COLS, row_to_user
-from routers.profiles import _get_feed
+from routers.profiles import _get_feed, _haversine
 
 
 class DiscoveryFeedTests(unittest.TestCase):
@@ -21,6 +22,7 @@ class DiscoveryFeedTests(unittest.TestCase):
                 if column in {
                     "id", "age", "is_premium", "is_approved", "is_verified",
                     "is_rejected", "is_blocked", "is_admin", "min_age", "max_age",
+                    "max_distance",
                 }
                 else "REAL" if column in {"lat", "lng"}
                 else "TEXT"
@@ -151,7 +153,7 @@ class DiscoveryFeedTests(unittest.TestCase):
 
         profiles = _get_feed(self.db, current, limit=10)
 
-        self.assertEqual([profile.id for profile in profiles], [2, 3, 5, 4])
+        self.assertEqual([profile.id for profile in profiles], [2, 3, 5, 6, 4])
         self.assertEqual(profiles[0].photo, "")
         self.assertEqual(profiles[0].photos, "[]")
         self.assertEqual(profiles[1].photo, "photo-3")
@@ -163,7 +165,7 @@ class DiscoveryFeedTests(unittest.TestCase):
             datetime.utcnow() - timedelta(minutes=5),
         )
 
-    def test_feed_never_returns_underage_profiles_from_legacy_filters(self):
+    def test_relaxed_age_filters_never_include_underage_profiles(self):
         self.add_user(7, "Underage", 17, "woman", '["man"]')
         self.db.execute("UPDATE users SET max_age=17 WHERE id=1")
         current = row_to_user(
@@ -172,7 +174,64 @@ class DiscoveryFeedTests(unittest.TestCase):
             ).fetchone()
         )
 
-        self.assertEqual(_get_feed(self.db, current), [])
+        profiles = _get_feed(self.db, current)
+        self.assertTrue(profiles)
+        self.assertTrue(all(profile.age >= 18 for profile in profiles))
+
+    def test_small_population_relaxes_age_and_distance_but_keeps_gender_rules(self):
+        self.db.execute(
+            """UPDATE users SET lat=0,lng=1,min_age=40,max_age=50,
+               max_distance=10 WHERE id=1"""
+        )
+        self.db.execute(
+            "UPDATE users SET age=24,lat=0,lng=2,min_age=60,max_age=70 WHERE id=2"
+        )
+        self.db.commit()
+        current = row_to_user(
+            self.db.execute(
+                f"SELECT {', '.join(USER_COLS)} FROM users WHERE id=1"
+            ).fetchone()
+        )
+
+        profiles = _get_feed(self.db, current, limit=10)
+
+        self.assertIn(2, [profile.id for profile in profiles])
+        self.assertAlmostEqual(_haversine(0, 1, 0, 2), 111.2, delta=0.2)
+
+    def test_saved_age_filters_apply_above_profile_threshold(self):
+        self.db.execute("UPDATE users SET max_age=25 WHERE id=1")
+        self.db.commit()
+        current = row_to_user(
+            self.db.execute(
+                f"SELECT {', '.join(USER_COLS)} FROM users WHERE id=1"
+            ).fetchone()
+        )
+
+        with patch(
+            "routers.profiles.discovery_filters_enabled", return_value=True
+        ):
+            profiles = _get_feed(self.db, current, limit=10)
+
+        self.assertNotIn(3, [profile.id for profile in profiles])
+
+    def test_strict_distance_filter_works_on_the_equator(self):
+        self.db.execute(
+            "UPDATE users SET lat=0,lng=1,max_distance=10 WHERE id=1"
+        )
+        self.db.execute("UPDATE users SET lat=0,lng=2 WHERE id=2")
+        self.db.commit()
+        current = row_to_user(
+            self.db.execute(
+                f"SELECT {', '.join(USER_COLS)} FROM users WHERE id=1"
+            ).fetchone()
+        )
+
+        with patch(
+            "routers.profiles.discovery_filters_enabled", return_value=True
+        ):
+            profiles = _get_feed(self.db, current, limit=10)
+
+        self.assertNotIn(2, [profile.id for profile in profiles])
 
     def test_feed_database_errors_are_not_reported_as_an_empty_feed(self):
         self.db.execute("DROP TABLE likes")

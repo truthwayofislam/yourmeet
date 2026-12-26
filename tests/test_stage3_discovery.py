@@ -14,7 +14,7 @@ import bot
 from database import USER_COLS, row_to_user
 from feature_store import FeatureStore
 from profile_privacy import can_view_profile_photo
-from vibe_matching import VIBE_RULES_VERSION
+from matching import DISCOVERY_RULES_VERSION
 
 
 class NonClosingConnection:
@@ -123,7 +123,7 @@ class Stage3DiscoveryTests(unittest.TestCase):
         self.assertEqual(len(cached), 10)
         self.assertTrue(all("photo" not in candidate for candidate in cached))
         self.assertEqual(
-            len(self.store.get_candidate_cache(1, VIBE_RULES_VERSION)),
+            len(self.store.get_candidate_cache(1, DISCOVERY_RULES_VERSION)),
             10,
         )
         with (
@@ -145,7 +145,8 @@ class Stage3DiscoveryTests(unittest.TestCase):
         self.assertFalse(can_view_profile_photo(viewer.id, candidate.id, candidate.mystery_until))
 
         self.db.execute("UPDATE users SET min_age=40 WHERE id=1")
-        self.assertIsNone(bot._load_candidate_for_delivery(self.db, 1, 2)[1])
+        with patch("bot.discovery_filters_enabled", return_value=True):
+            self.assertIsNone(bot._load_candidate_for_delivery(self.db, 1, 2)[1])
         self.db.execute("UPDATE users SET min_age=0 WHERE id=1")
         self.db.execute("INSERT INTO user_blocks VALUES (1,2)")
         self.assertIsNone(bot._load_candidate_for_delivery(self.db, 1, 2)[1])
@@ -155,7 +156,10 @@ class Stage3DiscoveryTests(unittest.TestCase):
         self.add_user(22, "Wrong reciprocal age", 26, "woman", '["man"]')
         self.db.execute("UPDATE users SET min_age=30,max_age=40 WHERE id=22")
         self.db.commit()
-        with patch("bot._feature_store", return_value=SimpleNamespace(initialized=False)):
+        with (
+            patch("bot._feature_store", return_value=SimpleNamespace(initialized=False)),
+            patch("bot.discovery_filters_enabled", return_value=True),
+        ):
             candidates = bot._discover_candidate_profiles(self.db, self.user, limit=20)
 
         ids = {candidate.id for candidate in candidates}
@@ -163,6 +167,22 @@ class Stage3DiscoveryTests(unittest.TestCase):
         self.assertNotIn(21, ids)
         self.assertNotIn(22, ids)
         self.assertTrue(all(candidate.age >= 18 for candidate in candidates))
+
+    def test_small_population_relaxes_age_preferences_but_not_gender_preferences(self):
+        self.db.execute(
+            "UPDATE users SET min_age=35,max_age=40 WHERE id=1"
+        )
+        self.db.execute(
+            "UPDATE users SET min_age=50,max_age=60 WHERE id=2"
+        )
+        self.db.commit()
+
+        with patch("bot._feature_store", return_value=SimpleNamespace(initialized=False)):
+            candidates = bot._discover_candidate_profiles(self.db, self.user, limit=20)
+
+        ids = {candidate.id for candidate in candidates}
+        self.assertIn(2, ids)
+        self.assertNotIn(21, ids)
 
 
 if __name__ == "__main__":

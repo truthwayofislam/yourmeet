@@ -35,6 +35,8 @@ class RemoteProfileConnection:
         self.calls.append((sql, params))
         if self.unavailable:
             raise database.DatabaseUnavailableError("remote unavailable")
+        if "COUNT(*) FROM users" in sql:
+            return Result(row=(1,))
         if "FROM users WHERE id=?" in sql:
             row = self.profiles.get(int(params[0]))
             return Result(row=row)
@@ -221,14 +223,16 @@ class ProfileCacheTests(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 profile = {**candidate, **overrides}
                 self.store.cache_profiles([profile])
-                _viewer, delivered = _load_candidate_for_delivery(remote, 1, 2)
+                with patch("bot.discovery_filters_enabled", return_value=True):
+                    _viewer, delivered = _load_candidate_for_delivery(remote, 1, 2)
                 self.assertIsNone(delivered)
                 self.assertFalse(any(
                     "FROM users WHERE id=?" in sql and params == (2,)
                     for sql, params in remote.calls
                 ))
         self.store.cache_profiles([candidate])
-        _viewer, delivered = _load_candidate_for_delivery(remote, 1, 2)
+        with patch("bot.discovery_filters_enabled", return_value=True):
+            _viewer, delivered = _load_candidate_for_delivery(remote, 1, 2)
         self.assertIsNotNone(delivered)
         self.assertEqual(delivered.name, "Candidate")
         self.assertFalse(any(
@@ -271,6 +275,8 @@ class ProfileCacheTests(unittest.TestCase):
 
             def execute(self, sql, params=()):
                 self.queries.append(sql)
+                if "COUNT(*) FROM users" in sql:
+                    return Result(row=(1,))
                 return Result(rows=[])
 
         viewer = User({
@@ -294,7 +300,10 @@ class ProfileCacheTests(unittest.TestCase):
             profiles = _discover_candidate_profiles(remote, viewer)
 
         self.assertEqual([profile.id for profile in profiles], [2])
-        self.assertFalse(any("FROM users" in query for query in remote.queries))
+        self.assertFalse(any(
+            "FROM users" in query and "COUNT(*)" not in query
+            for query in remote.queries
+        ))
         self.assertTrue(any("FROM user_blocks" in query for query in remote.queries))
 
     def test_web_feed_includes_cached_candidate_ids_when_loading_boosts(self):
@@ -326,6 +335,8 @@ class ProfileCacheTests(unittest.TestCase):
             _use_turso = True
 
             def execute(self, _sql, _params=()):
+                if "COUNT(*) FROM users" in _sql:
+                    return Result(row=(2,))
                 return Result()
 
             def commit(self):

@@ -620,6 +620,23 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
             ("refunded",),
         )
 
+    def test_refund_claim_does_not_commit_before_purchase_state_update(self):
+        self.add_purchase("icebreaker", 20, target_id=2)
+        self.db.begin()
+
+        self.assertTrue(
+            payment.claim_star_refund("purchase-1", "refund-charge", self.db)
+        )
+        self.assertTrue(self.db.connection.in_transaction)
+
+        self.db.rollback()
+        self.assertEqual(
+            self.db.execute(
+                "SELECT COUNT(*) FROM telegram_star_refunds"
+            ).fetchone()[0],
+            0,
+        )
+
     async def test_likes_empty_state_does_not_offer_reveal(self):
         message = SimpleNamespace(
             delete=AsyncMock(),

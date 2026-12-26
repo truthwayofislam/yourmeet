@@ -1,9 +1,14 @@
 import json
+import logging
+import math
 from datetime import datetime, timedelta, timezone
 
 
 GENDER_CODES = frozenset({"man", "woman", "nonbinary", "self_describe"})
 PREFERENCE_CODES = GENDER_CODES | {"everyone"}
+DISCOVERY_FILTER_THRESHOLD = 15_000
+DISCOVERY_RULES_VERSION = "discovery-v3"
+_ERROR_LOGGER = logging.getLogger("vibely.errors")
 
 _LEGACY_GENDERS = {"male": "man", "female": "woman"}
 
@@ -58,6 +63,58 @@ def is_compatible(
         candidate_gender_code in parse_preferences(user_preferences)
         and user_gender_code in parse_preferences(candidate_preferences)
     )
+
+
+def discovery_filters_enabled(db) -> bool:
+    from database import DatabaseUnavailableError
+
+    try:
+        row = db.execute(
+            """SELECT COUNT(*) FROM users
+               WHERE is_approved=1
+                 AND is_blocked=0
+                 AND is_rejected=0
+                 AND age>=18"""
+        ).fetchone()
+    except DatabaseUnavailableError as exc:
+        _ERROR_LOGGER.warning(
+            "discovery profile count unavailable; enforcing saved filters "
+            "error_type=%s",
+            type(exc).__name__,
+        )
+        return True
+    if not row:
+        raise RuntimeError("Could not determine eligible discovery profile count.")
+    return int(row[0] or 0) > DISCOVERY_FILTER_THRESHOLD
+
+
+def has_location_coordinates(latitude: object, longitude: object) -> bool:
+    try:
+        latitude = float(latitude)
+        longitude = float(longitude)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(latitude) or not math.isfinite(longitude):
+        return False
+    if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+        return False
+    # Older profiles use (0, 0) as the sentinel for an unresolved city.
+    return not (latitude == 0 and longitude == 0)
+
+
+def haversine_distance_km(lat1, lng1, lat2, lng2) -> float:
+    if any(value is None or value == "" for value in (lat1, lng1, lat2, lng2)):
+        return 0.0
+    radius = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = (
+        math.sin(dphi / 2) ** 2
+        + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    )
+    a = min(1.0, max(0.0, a))
+    return 2 * radius * math.asin(math.sqrt(a))
 
 
 def candidate_accepts_age(age: object, min_age: object, max_age: object) -> bool:

@@ -200,13 +200,24 @@ async def logout():
 
 
 def _delete_user_data(db, user_id: int):
+    match_ids = [
+        row[0]
+        for row in db.execute(
+            "SELECT id FROM matches WHERE user1_id=? OR user2_id=?",
+            (user_id, user_id),
+        ).fetchall()
+    ]
     for tbl, c1, c2 in [
         ("likes", "from_user", "to_user"),
         ("intro_messages", "from_user", "to_user"),
         ("matches", "user1_id", "user2_id"),
         ("skips", "user_id", "skipped_id"),
+        ("skip_events", "user_id", "target_id"),
         ("referrals", "referrer_id", "referred_id"),
         ("reports", "reporter_id", "reported_id"),
+        ("user_blocks", "blocker_id", "blocked_id"),
+        ("user_views", "viewer_id", "viewed_id"),
+        ("unlocked_likes", "user_id", "liker_id"),
     ]:
         db.execute(f"DELETE FROM {tbl} WHERE {c1}=? OR {c2}=?", (user_id, user_id))
     session_ids = [
@@ -219,5 +230,16 @@ def _delete_user_data(db, user_id: int):
         db.execute(f"DELETE FROM chat_messages WHERE session_id IN ({placeholders})", tuple(session_ids))
     db.execute("DELETE FROM chat_sessions WHERE user1_id=? OR user2_id=?", (user_id, user_id))
     db.execute("DELETE FROM vibe_answers WHERE user_id=?", (user_id,))
+    if match_ids:
+        placeholders = ",".join("?" for _ in match_ids)
+        db.execute(
+            f"DELETE FROM vibe_answers WHERE match_id IN ({placeholders})",
+            tuple(match_ids),
+        )
+        db.execute(
+            f"DELETE FROM vibe_scores WHERE match_id IN ({placeholders})",
+            tuple(match_ids),
+        )
+    db.execute("DELETE FROM reengagement_deliveries WHERE user_id=?", (user_id,))
     db.execute("DELETE FROM users WHERE id=?", (user_id,))
     db.commit()

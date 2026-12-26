@@ -478,7 +478,6 @@ def claim_star_refund(purchase_id, charge_id, db):
         )
     except DuplicateError:
         return False
-    db.commit()
     return True
 
 

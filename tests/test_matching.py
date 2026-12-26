@@ -1,7 +1,11 @@
+import sqlite3
 import unittest
 
 from matching import (
+    DISCOVERY_FILTER_THRESHOLD,
     candidate_accepts_age,
+    discovery_filters_enabled,
+    has_location_coordinates,
     discovery_rank,
     interest_overlap_count,
     is_compatible,
@@ -12,6 +16,34 @@ from matching import (
 
 
 class MatchingTests(unittest.TestCase):
+    def test_discovery_filters_switch_only_above_eligible_profile_threshold(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute(
+            """CREATE TABLE users (
+                is_approved INTEGER,
+                is_blocked INTEGER,
+                is_rejected INTEGER,
+                age INTEGER
+            )"""
+        )
+        db.executemany(
+            "INSERT INTO users VALUES (1,0,0,25)",
+            [() for _ in range(DISCOVERY_FILTER_THRESHOLD)],
+        )
+        db.execute("INSERT INTO users VALUES (1,0,0,17)")
+        db.execute("INSERT INTO users VALUES (1,1,0,25)")
+        self.assertFalse(discovery_filters_enabled(db))
+
+        db.execute("INSERT INTO users VALUES (1,0,0,25)")
+        self.assertTrue(discovery_filters_enabled(db))
+
+    def test_location_coordinates_handle_zero_axis_and_unknown_origin_sentinel(self):
+        self.assertTrue(has_location_coordinates(0, 1))
+        self.assertTrue(has_location_coordinates(1, 0))
+        self.assertFalse(has_location_coordinates(0, 0))
+        self.assertFalse(has_location_coordinates(None, None))
+
     def test_legacy_gender_and_preference_values_remain_compatible(self):
         self.assertEqual(normalize_gender("female"), "woman")
         self.assertTrue(is_compatible("male", "female", "female", "male"))

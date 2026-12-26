@@ -244,8 +244,11 @@ async def chat_history(match_id: int, db=Depends(get_db), current_user=Depends(g
 
         return JSONResponse({"messages": result, "other_name": other_name})
     except Exception as e:
-        print(f"[CHAT HISTORY] error: {type(e).__name__}")
-        return JSONResponse({"messages": [], "other_name": ""})
+        _ERROR_LOGGER.error(
+            "chat history lookup failed error_type=%s",
+            type(e).__name__,
+        )
+        return JSONResponse({"error": "chat_history_unavailable"}, status_code=500)
 
 
 @router.post("/chat/end/{session_id}")
@@ -347,9 +350,11 @@ async def forward_message(
         return "loop_paused"
 
     # Check expiry
-    if not is_premium and expires_at:
+    if not is_premium:
         try:
-            expired = datetime.utcnow() > datetime.strptime(expires_at, "%Y-%m-%d %H:%M:%S")
+            expired = not expires_at or datetime.utcnow() > datetime.strptime(
+                expires_at, "%Y-%m-%d %H:%M:%S"
+            )
         except (ValueError, TypeError):
             expired = True
         if expired:

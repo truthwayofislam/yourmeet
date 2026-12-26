@@ -2,6 +2,7 @@ import os
 import secrets
 import sqlite3
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("SECRET_KEY", secrets.token_hex(32))
@@ -95,6 +96,44 @@ class ChatLoopGuardTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT COUNT(*) FROM chat_messages WHERE session_id=10"
             ).fetchone()[0],
             7,
+        )
+
+    async def test_free_chat_with_missing_expiry_is_closed(self):
+        self.db.execute(
+            "UPDATE chat_sessions SET is_premium_chat=0,expires_at=NULL WHERE id=10"
+        )
+        self.db.commit()
+
+        with patch(
+            "routers.chat._notify_chat_end", new_callable=AsyncMock
+        ) as notify:
+            result = await chat.forward_message("100", "hello", self.db)
+
+        self.assertFalse(result)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT is_active FROM chat_sessions WHERE id=10"
+            ).fetchone()[0],
+            0,
+        )
+        notify.assert_any_await("100", 10)
+        notify.assert_any_await("200", 10)
+
+    async def test_chat_history_reports_database_errors_instead_of_empty_history(self):
+        class FailingDatabase:
+            def execute(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("database unavailable")
+
+        response = await chat.chat_history(
+            10,
+            db=FailingDatabase(),
+            current_user=SimpleNamespace(id=100, is_premium=True),
+        )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(
+            response.body,
+            b'{"error":"chat_history_unavailable"}',
         )
 
 
