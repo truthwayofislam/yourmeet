@@ -83,7 +83,8 @@ class TestDatabase:
                 is_premium_chat INTEGER DEFAULT 0,
                 expires_at TEXT,
                 is_active INTEGER DEFAULT 1,
-                extension_notified INTEGER DEFAULT 0
+                extension_notified INTEGER DEFAULT 0,
+                random_letter_id INTEGER DEFAULT 0
             );
             CREATE TABLE chat_purchase_grants (
                 purchase_id TEXT PRIMARY KEY,
@@ -98,6 +99,12 @@ class TestDatabase:
                 id INTEGER PRIMARY KEY,
                 user1_id INTEGER NOT NULL,
                 user2_id INTEGER NOT NULL
+            );
+            CREATE TABLE random_letters (
+                id INTEGER PRIMARY KEY,
+                sender_id INTEGER NOT NULL,
+                recipient_id INTEGER NOT NULL,
+                status TEXT NOT NULL
             );
             CREATE TABLE unlocked_likes (
                 user_id INTEGER NOT NULL,
@@ -115,6 +122,11 @@ class TestDatabase:
             CREATE TABLE user_blocks (
                 blocker_id INTEGER NOT NULL,
                 blocked_id INTEGER NOT NULL
+            );
+            CREATE TABLE reports (
+                reporter_id INTEGER NOT NULL,
+                reported_id INTEGER NOT NULL,
+                reason TEXT
             );
             CREATE TABLE skips (
                 user_id INTEGER NOT NULL,
@@ -188,6 +200,7 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
         expires_at="2099-01-01 12:00:00",
         is_active=1,
         matched=True,
+        random_letter_id=0,
     ):
         self.db.execute("INSERT INTO users (id,telegram_id) VALUES (2,'200')")
         if matched:
@@ -197,10 +210,15 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
         self.db.execute(
             """INSERT INTO chat_sessions
                (id,user1_id,user2_id,user1_tg_id,user2_tg_id,is_premium_chat,
-                expires_at,is_active)
-               VALUES (?,?,?,'100','200',0,?,?)""",
-            (session_id, 1, 2, expires_at, is_active),
+               expires_at,is_active,random_letter_id)
+               VALUES (?,?,?,'100','200',0,?,?,?)""",
+            (session_id, 1, 2, expires_at, is_active, random_letter_id),
         )
+        if random_letter_id:
+            self.db.execute(
+               "INSERT INTO random_letters VALUES (?,?,?,'sent')",
+               (random_letter_id, 1, 2),
+            )
         self.db.commit()
 
     async def test_unified_invoice_tracks_a_single_use_boost_purchase(self):
@@ -309,6 +327,31 @@ class StarPaymentTests(unittest.IsolatedAsyncioTestCase):
                     bot=bot_client,
                 )
         self.assertIsNone(bot_client.invoice)
+
+    async def test_letter_chat_can_use_existing_paid_extension_products(self):
+        self.add_chat_session(matched=False, random_letter_id=900)
+        bot_client = FakeBot()
+        with patch.object(payment, "get_conn", return_value=self.db):
+            payload = await payment.send_star_invoice(
+                "100",
+                "Extend letter chat",
+                "chat_extend_30m",
+                15,
+                target_id=500,
+                bot=bot_client,
+            )
+
+        purchase = payment.handle_successful_payment(
+            "100", payload, "letter-chat-charge", "XTR", 15, self.db
+        )
+
+        self.assertEqual(purchase["status"], "completed")
+        self.assertEqual(
+            self.db.execute(
+                "SELECT expires_at,is_active FROM chat_sessions WHERE id=500"
+            ).fetchone(),
+            ("2099-01-01 12:30:00", 1),
+        )
 
     async def test_chat_payment_after_unmatch_is_claimed_for_one_refund(self):
         self.add_chat_session()

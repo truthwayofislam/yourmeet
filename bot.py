@@ -145,6 +145,8 @@ def build_bot() -> Application:
     app.add_handler(CommandHandler("block", cmd_block, filters=PRIV))
     app.add_handler(CommandHandler("filters", cmd_filters, filters=PRIV))
     app.add_handler(CommandHandler("engagement", cmd_engagement, filters=PRIV))
+    app.add_handler(CommandHandler("letters", cmd_letters, filters=PRIV))
+    app.add_handler(CommandHandler("letter", cmd_letter, filters=PRIV))
     app.add_handler(PrivateCallbackQueryHandler(cb_language, pattern=r"^lang:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_buy, pattern=r"^buy:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_filter, pattern=r"^filter:"))
@@ -154,6 +156,12 @@ def build_bot() -> Application:
     app.add_handler(PrivateCallbackQueryHandler(cb_vibe, pattern=r"^vibe:"))
     app.add_handler(PrivateCallbackQueryHandler(cb_report, pattern=r"^report:\d+$"))
     app.add_handler(PrivateCallbackQueryHandler(cb_report_reason, pattern=r"^reportreason:"))
+    app.add_handler(PrivateCallbackQueryHandler(
+        cb_report_random_letter, pattern=r"^letterreport:\d+$"
+    ))
+    app.add_handler(PrivateCallbackQueryHandler(
+        cb_start_random_letter_chat, pattern=r"^letterchat:\d+$"
+    ))
     app.add_handler(PrivateCallbackQueryHandler(
         cb_message_intro, pattern=r"^message:\d+$"
     ))
@@ -2483,6 +2491,7 @@ _REPORT_LABELS = {
     "harassment": "😠 Harassment",
     "inappropriate": "🚫 Inappropriate",
     "other": "❓ Other",
+    "random_letter": "✉️ Random letter",
 }
 
 
@@ -3282,6 +3291,8 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/profile — View your profile\n"
         "/matches — Your meaningful connections\n"
         "/premium — Community support and visibility\n\n"
+        "/letter <text> — Send an anonymous letter (100 characters max)\n"
+        "/letters on|off — Choose whether you receive random letters\n\n"
         f"{s(lang, 'engagement_help')}\n\n"
         "Tap a button below, or type any command.",
         parse_mode="HTML",
@@ -3366,6 +3377,393 @@ async def cb_engagement(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ),
         show_alert=True,
     )
+
+
+async def cmd_letters(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user = _get_user(str(update.effective_user.id))
+    language = (user.language if user else _lang(update)) or "en"
+    if not user:
+        await update.message.reply_text(s(language, "no_profile"))
+        return
+    args = ctx.args or []
+    action = args[0].casefold() if args else "status"
+    if action not in {"on", "off", "status"} or len(args) > 1:
+        await update.message.reply_text(
+            "Use /letters on to opt in, /letters off to opt out, or /letters to check."
+        )
+        return
+
+    from database import get_conn
+
+    db = get_conn()
+    try:
+        if action == "status":
+            row = db.execute(
+                "SELECT random_letters_opt_in FROM users WHERE id=?",
+                (user.id,),
+            ).fetchone()
+            enabled = bool(row and row[0])
+        else:
+            from random_letters import set_recipient_opt_in
+
+            result = set_recipient_opt_in(db, user.id, action == "on")
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "random letter preference update failed error_type=%s",
+            type(exc).__name__,
+        )
+        await update.message.reply_text(
+            "Could not update your preference. Please try again."
+        )
+        return
+    finally:
+        db.close()
+
+    if action == "status":
+        await update.message.reply_text(
+            "You are opted in to receive at most one random letter per day."
+            if enabled
+            else "You are not opted in to receive random letters."
+        )
+        return
+    messages = {
+        "enabled": (
+            "You opted in. You may receive at most one anonymous letter per day; "
+            "use /letters off whenever you want."
+        ),
+        "disabled": "You opted out and will not receive random letters.",
+        "profile_required": "Create a profile before changing this setting.",
+        "profile_unavailable": (
+            "Only approved adult members with current terms accepted can opt in."
+        ),
+    }
+    await update.message.reply_text(messages[result])
+
+
+async def cmd_letter(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        await update.message.delete()
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "random letter source message deletion failed error_type=%s",
+            type(exc).__name__,
+        )
+        await update.effective_chat.send_message(
+            "Your letter was not sent because I could not delete your original message. "
+            "Please try again."
+        )
+        return
+    user = _get_user(str(update.effective_user.id))
+    if not user:
+        await update.effective_chat.send_message(
+            "Create a profile before sending a random letter."
+        )
+        return
+    parts = (update.message.text or "").split(maxsplit=1)
+    raw_text = parts[1] if len(parts) > 1 else ""
+    from database import get_conn
+    from random_letters import (
+        MAX_RANDOM_LETTER_LENGTH,
+        complete_random_letter,
+        reserve_random_letter,
+    )
+
+    db = get_conn()
+    try:
+        result, reservation = reserve_random_letter(db, user.id, raw_text)
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "random letter reservation failed error_type=%s",
+            type(exc).__name__,
+        )
+        await update.effective_chat.send_message(
+            "Could not send your letter right now. Please try again later."
+        )
+        return
+    finally:
+        db.close()
+
+    if result != "reserved":
+        messages = {
+            "empty": "Write a short note after /letter.",
+            "too_long": (
+                f"Letters can be up to {MAX_RANDOM_LETTER_LENGTH} characters."
+            ),
+            "contact_info": (
+                "Letters cannot include links, contact details, or usernames."
+            ),
+            "profile_required": "Create a profile before sending a random letter.",
+            "profile_unavailable": (
+                "Only approved adult members with current terms accepted can send letters."
+            ),
+            "daily_limit": "You have reached today's random-letter limit.",
+            "no_recipient": "No eligible opted-in recipient is available right now.",
+        }
+        await update.effective_chat.send_message(messages[result])
+        return
+
+    letter_id = reservation["letter_id"]
+    try:
+        await ctx.bot.send_message(
+            chat_id=reservation["telegram_id"],
+            text=f"✉️ Anonymous letter:\n\n{raw_text.strip()}",
+            parse_mode=None,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    "💬 Start 1-minute chat",
+                    callback_data=f"letterchat:{letter_id}",
+                )],
+                [InlineKeyboardButton(
+                    "⚠️ Report letter",
+                    callback_data=f"letterreport:{letter_id}",
+                )],
+            ]),
+        )
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "random letter delivery failed error_type=%s",
+            type(exc).__name__,
+        )
+        db = get_conn()
+        try:
+            complete_random_letter(db, letter_id, sent=False)
+        except Exception as update_exc:
+            _ERROR_LOGGER.error(
+                "random letter failure state update failed error_type=%s",
+                type(update_exc).__name__,
+            )
+        finally:
+            db.close()
+        await update.effective_chat.send_message(
+            "Your letter could not be delivered. Please try again later."
+        )
+        return
+
+    db = get_conn()
+    try:
+        complete_random_letter(db, letter_id, sent=True)
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "random letter sent state update failed error_type=%s",
+            type(exc).__name__,
+        )
+    finally:
+        db.close()
+    await update.effective_chat.send_message(
+        "Your anonymous letter was sent to a random opted-in member."
+    )
+
+
+async def cb_report_random_letter(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    raw_id = (query.data or "").split(":", 1)[-1]
+    if not raw_id.isascii() or not raw_id.isdigit() or len(raw_id) > 19:
+        await query.answer("Invalid report request.", show_alert=True)
+        return
+    letter_id = int(raw_id)
+    reporter = _get_user(str(update.effective_user.id))
+    if not reporter:
+        await query.answer("This letter is unavailable.", show_alert=True)
+        return
+
+    from database import get_conn, log_audit
+
+    db = get_conn()
+    try:
+        letter = db.execute(
+            """SELECT sender_id FROM random_letters
+               WHERE id=? AND recipient_id=? AND status='sent'""",
+            (letter_id, reporter.id),
+        ).fetchone()
+        if not letter or int(letter[0]) == reporter.id:
+            await query.answer("This letter is unavailable.", show_alert=True)
+            return
+        sender_id = int(letter[0])
+        db.begin()
+        inserted = db.execute(
+            """INSERT OR IGNORE INTO reports (reporter_id,reported_id,reason)
+               VALUES (?,?,'random_letter') RETURNING id""",
+            (reporter.id, sender_id),
+        ).fetchone()
+        count_row = db.execute(
+            "SELECT COUNT(*) FROM reports WHERE reported_id=?",
+            (sender_id,),
+        ).fetchone()
+        count = int(count_row[0]) if count_row else 0
+        flagged = count >= 3
+        if flagged:
+            db.execute(
+                """UPDATE users SET is_approved=0
+                   WHERE id=? AND (
+                       SELECT COUNT(*) FROM reports WHERE reported_id=?
+                   )>=3""",
+                (sender_id, sender_id),
+            )
+        sender_row = db.execute(
+            "SELECT name FROM users WHERE id=?",
+            (sender_id,),
+        ).fetchone()
+        db.commit()
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception as rollback_exc:
+            _ERROR_LOGGER.error(
+                "random letter report rollback failed error_type=%s",
+                type(rollback_exc).__name__,
+            )
+        _ERROR_LOGGER.error(
+            "random letter report failed error_type=%s",
+            type(exc).__name__,
+        )
+        await query.answer(
+            "Could not submit the report. Please try again.",
+            show_alert=True,
+        )
+        return
+    finally:
+        db.close()
+
+    if not inserted:
+        await query.answer("You have already reported this member.", show_alert=True)
+        return
+    log_audit(str(update.effective_user.id), "report_random_letter", sender_id)
+    await query.answer("Thanks. Your report was sent to the moderation team.")
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await _notify_admin_report(
+        ctx.bot,
+        reporter,
+        sender_id,
+        sender_row[0] if sender_row else "Unknown",
+        "random_letter",
+        count,
+        flagged,
+    )
+
+
+async def cb_start_random_letter_chat(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    raw_id = (query.data or "").split(":", 1)[-1]
+    if not raw_id.isascii() or not raw_id.isdigit() or len(raw_id) > 19:
+        await query.answer("Invalid chat request.", show_alert=True)
+        return
+    letter_id = int(raw_id)
+    recipient = _get_user(str(update.effective_user.id))
+    if not recipient:
+        await query.answer("This letter is unavailable.", show_alert=True)
+        return
+
+    from datetime import datetime, timedelta
+    from database import DuplicateError, get_conn
+
+    db = get_conn()
+    created = None
+    try:
+        letter = db.execute(
+            """SELECT sender.id,sender.telegram_id,sender.name,sender.language,
+                      receiver.telegram_id,receiver.name,receiver.language
+               FROM random_letters rl
+               JOIN users sender ON sender.id=rl.sender_id
+               JOIN users receiver ON receiver.id=rl.recipient_id
+               WHERE rl.id=? AND rl.recipient_id=? AND rl.status='sent'
+                 AND sender.age>=18 AND sender.is_approved=1
+                 AND sender.is_blocked=0 AND sender.is_rejected=0
+                 AND sender.terms_accepted=1 AND sender.terms_version>=?
+                 AND receiver.age>=18 AND receiver.is_approved=1
+                 AND receiver.is_blocked=0 AND receiver.is_rejected=0
+                 AND receiver.terms_accepted=1 AND receiver.terms_version>=?
+                 AND receiver.random_letters_opt_in=1
+                 AND NOT EXISTS (
+                     SELECT 1 FROM user_blocks
+                     WHERE (blocker_id=sender.id AND blocked_id=receiver.id)
+                        OR (blocker_id=receiver.id AND blocked_id=sender.id)
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM reports
+                     WHERE (reporter_id=sender.id AND reported_id=receiver.id)
+                        OR (reporter_id=receiver.id AND reported_id=sender.id)
+                 )""",
+            (letter_id, recipient.id, TERMS_VERSION, TERMS_VERSION),
+        ).fetchone()
+        if not letter or not letter[1] or not letter[4]:
+            await query.answer("This letter is no longer available for chat.", show_alert=True)
+            return
+        sender_id, sender_tg, _sender_name, sender_lang, receiver_tg, _receiver_name, receiver_lang = letter
+        existing = db.execute(
+            "SELECT id FROM chat_sessions WHERE random_letter_id=?",
+            (letter_id,),
+        ).fetchone()
+        if existing:
+            await query.answer("This letter's one-minute chat was already started.", show_alert=True)
+            return
+
+        expiry = (datetime.utcnow() + timedelta(minutes=1)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        try:
+            created = db.execute(
+                """INSERT INTO chat_sessions
+                   (user1_id,user2_id,user1_tg_id,user2_tg_id,
+                    is_premium_chat,expires_at,random_letter_id)
+                   VALUES (?,?,?,?,0,?,?) RETURNING id""",
+                (
+                    sender_id,
+                    recipient.id,
+                    str(sender_tg),
+                    str(receiver_tg),
+                    expiry,
+                    letter_id,
+                ),
+            ).fetchone()
+        except DuplicateError:
+            created = None
+        if not created:
+            await query.answer("This letter's one-minute chat was already started.", show_alert=True)
+            return
+        session_id = int(created[0])
+        db.commit()
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "random letter chat start failed error_type=%s",
+            type(exc).__name__,
+        )
+        await query.answer("Could not start the chat. Please try again.", show_alert=True)
+        return
+    finally:
+        db.close()
+
+    await query.answer("One-minute anonymous chat started.")
+    try:
+        await query.edit_message_reply_markup(
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "⚠️ Report letter",
+                    callback_data=f"letterreport:{letter_id}",
+                )
+            ]])
+        )
+    except Exception as exc:
+        _ERROR_LOGGER.error(
+            "random letter chat button update failed error_type=%s",
+            type(exc).__name__,
+        )
+
+    from routers.chat import _notify_chat_start
+
+    for telegram_id, language in (
+        (str(sender_tg), sender_lang or "en"),
+        (str(receiver_tg), receiver_lang or "en"),
+    ):
+        await _notify_chat_start(
+            telegram_id,
+            "another member",
+            "1 minute",
+            language,
+            session_id,
+        )
 
 
 async def cmd_delete(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4738,13 +5136,13 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 try:
                     await ctx.bot.send_message(
                         chat_id=partner_id,
-                        text="⏳ Your match extended the shared chat by 30 minutes.",
+                        text="⏳ The other participant extended the shared chat by 30 minutes.",
                     )
                 except Exception as e:
                     print(f"[CHAT EXTEND] partner notification failed: {type(e).__name__}")
     elif product == "chat_unlimited":
         sent = await update.message.reply_text(
-            "♾️ Unlimited chat is now unlocked for this match."
+            "♾️ Unlimited time is now unlocked for this chat."
         )
         await _track_bot_message(ctx, sent.message_id)
         partner_ids = purchase.get("chat_members", ())
@@ -4753,7 +5151,7 @@ async def successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 try:
                     await ctx.bot.send_message(
                         chat_id=partner_id,
-                        text="♾️ Your match unlocked unlimited chat for this match.",
+                        text="♾️ The other participant unlocked unlimited time for this chat.",
                     )
                 except Exception as e:
                     print(f"[CHAT EXTEND] partner notification failed: {type(e).__name__}")

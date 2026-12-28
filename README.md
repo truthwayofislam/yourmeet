@@ -76,6 +76,21 @@ profile setup, and authenticated account features.
 - The AI receives only the language, date, delivery window, and a random seed;
   it does not receive profile data or make claims about likes or matches.
 
+### Random letters
+
+- Members can send an anonymous letter per day with `/letter <text>`, up to
+  100 characters. Free members can send one per day; Premium members can send
+  three to different recipients per day. Letters reject contact details and links.
+- Recipients must explicitly opt in with `/letters on`; `/letters off` opts
+  out. Delivery selects a random approved adult who accepted the current terms,
+  has not blocked/reported the sender, and has not received another random
+  letter that UTC day.
+- Each delivered letter includes a report button and an optional button to
+  start an anonymous one-minute Telegram chat. At expiry, the existing Stars
+  options can extend the chat by 30 minutes or unlock unlimited time. Letter
+  text is not stored in the database; delivery metadata is retained for rate
+  limits, chat authorization, reports, and account deletion.
+
 ### Chats and feedback
 
 - A mutual match can start a private, text-based Telegram chat. Free chats last
@@ -152,6 +167,8 @@ Commands are handled in private chats. The user bot supports:
 | `/filters <min_age> <max_age> <km>` | Set discovery age and distance filters |
 | `/language` | Change the bot language |
 | `/engagement [on|off]` | Manage optional AI-generated re-engagement prompts |
+| `/letter <text>` | Send one anonymous random letter, up to 100 characters |
+| `/letters [on|off]` | Opt in or out of receiving random letters |
 | `/likes` | View incoming likes or reveal an individual like |
 | `/boost` | Activate a Premium or Stars visibility boost |
 | `/mystery` | Manage Premium Mystery Mode |
@@ -289,7 +306,9 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 Telegram webhook operation requires a publicly reachable HTTPS `APP_URL` and
 both bot tokens. Render deployment configuration is in `render.yaml`; it
 installs `requirements.txt` and runs the FastAPI app with Uvicorn on the
-platform-provided port.
+platform-provided port. To refresh the main bot's Telegram command menu
+without restarting the app, run `.venv/bin/python sync_bot_commands.py` with
+`TELEGRAM_BOTS_KEY` configured in the environment or local `.env`.
 
 Run the test suite from the repository root:
 

@@ -241,5 +241,9 @@ def _delete_user_data(db, user_id: int):
             tuple(match_ids),
         )
     db.execute("DELETE FROM reengagement_deliveries WHERE user_id=?", (user_id,))
+    db.execute(
+        "DELETE FROM random_letters WHERE sender_id=? OR recipient_id=?",
+        (user_id, user_id),
+    )
     db.execute("DELETE FROM users WHERE id=?", (user_id,))
     db.commit()

@@ -33,6 +33,9 @@ class AccountDeletionTests(unittest.TestCase):
             CREATE TABLE vibe_answers (match_id INTEGER, user_id INTEGER);
             CREATE TABLE vibe_scores (match_id INTEGER);
             CREATE TABLE reengagement_deliveries (user_id INTEGER);
+            CREATE TABLE random_letters (
+                sender_id INTEGER, recipient_id INTEGER, message TEXT
+            );
 
             INSERT INTO users VALUES (1);
             INSERT INTO users VALUES (2);
@@ -59,6 +62,8 @@ class AccountDeletionTests(unittest.TestCase):
             INSERT INTO vibe_scores VALUES (10);
             INSERT INTO vibe_scores VALUES (11);
             INSERT INTO reengagement_deliveries VALUES (1);
+            INSERT INTO random_letters VALUES (1,2,'private letter');
+            INSERT INTO random_letters VALUES (3,1,'another letter');
             """
         )
 
@@ -83,6 +88,7 @@ class AccountDeletionTests(unittest.TestCase):
             "chat_sessions": 1,
             "chat_messages": 1,
             "reengagement_deliveries": 0,
+            "random_letters": 0,
         }
         for table, expected_count in remaining_rows.items():
             self.assertEqual(

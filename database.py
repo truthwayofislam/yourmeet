@@ -637,6 +637,19 @@ def init_db():
             reason TEXT,
             created_at TEXT DEFAULT (datetime('now'))
         )""",
+        """CREATE TABLE IF NOT EXISTS random_letters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender_id INTEGER NOT NULL,
+            recipient_id INTEGER NOT NULL,
+            message TEXT NOT NULL,
+            delivery_date TEXT NOT NULL,
+            recipient_slot INTEGER NOT NULL DEFAULT 1 CHECK (recipient_slot=1),
+            sender_slot INTEGER NOT NULL DEFAULT 1 CHECK (sender_slot BETWEEN 1 AND 3),
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending','sent','failed')),
+            created_at TEXT DEFAULT (datetime('now')),
+            sent_at TEXT DEFAULT ''
+        )""",
         """CREATE TABLE IF NOT EXISTS chat_sessions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user1_id INTEGER NOT NULL,
@@ -650,6 +663,7 @@ def init_db():
             extension_notified INTEGER DEFAULT 0,
             loop_paused INTEGER DEFAULT 0,
             loop_pause_notified INTEGER DEFAULT 0,
+            random_letter_id INTEGER DEFAULT 0,
             created_at TEXT DEFAULT (datetime('now'))
         )""",
         """CREATE TABLE IF NOT EXISTS chat_purchase_grants (
@@ -883,6 +897,8 @@ def init_db():
         "ALTER TABLE chat_sessions ADD COLUMN extension_notified INTEGER DEFAULT 0",
         "ALTER TABLE chat_sessions ADD COLUMN loop_paused INTEGER DEFAULT 0",
         "ALTER TABLE chat_sessions ADD COLUMN loop_pause_notified INTEGER DEFAULT 0",
+        "ALTER TABLE chat_sessions ADD COLUMN random_letter_id INTEGER DEFAULT 0",
+        "ALTER TABLE random_letters ADD COLUMN sender_slot INTEGER DEFAULT 1",
         "ALTER TABLE vibe_answers ADD COLUMN date TEXT DEFAULT ''",
         # Premium-offer memory: how many days the admin gifted this user —
         # their referral reward equals this when their link brings 3 users.
@@ -898,6 +914,7 @@ def init_db():
         "ALTER TABLE users ADD COLUMN voice_note_admin TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN last_active TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN reengagement_opt_in INTEGER DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN random_letters_opt_in INTEGER DEFAULT 0",
         "ALTER TABLE users ADD COLUMN swipe_bonus_remaining INTEGER DEFAULT 0",
         "ALTER TABLE likes ADD COLUMN quota_exempt INTEGER DEFAULT 0",
         "ALTER TABLE skips ADD COLUMN skip_event_id TEXT DEFAULT ''",
@@ -939,6 +956,48 @@ def init_db():
             "database index creation deferred index=idx_users_reengagement error_type=%s",
             type(e).__name__,
         )
+
+    try:
+        conn.execute(
+            "UPDATE random_letters SET message='' WHERE message<>''"
+        )
+        conn.execute(
+            """UPDATE random_letters
+               SET status='failed',message=''
+               WHERE status IN ('pending','sent')
+                 AND id NOT IN (
+                     SELECT MIN(id) FROM random_letters
+                     WHERE status IN ('pending','sent')
+                     GROUP BY recipient_id,delivery_date
+                 )"""
+        )
+        conn.commit()
+        conn.execute("DROP INDEX IF EXISTS idx_random_letters_sender_date")
+        conn.execute("DROP INDEX IF EXISTS idx_random_letters_recipient_slot")
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_random_letters_sender_slot
+               ON random_letters(sender_id, delivery_date, sender_slot)
+               WHERE status IN ('pending','sent')"""
+        )
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_random_letters_recipient_date
+               ON random_letters(recipient_id, delivery_date)
+               WHERE status IN ('pending','sent')"""
+        )
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_random_letter
+               ON chat_sessions(random_letter_id)
+               WHERE random_letter_id>0"""
+        )
+    except Exception as exc:
+        _ERROR_LOGGER.critical(
+            "random letter idempotency constraint unavailable error_type=%s",
+            type(exc).__name__,
+        )
+        conn.close()
+        raise RuntimeError(
+            "Random letter constraints could not be initialized."
+        ) from exc
 
     try:
         conn.execute(

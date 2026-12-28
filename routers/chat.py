@@ -33,7 +33,7 @@ def _chat_offer_markup(session_id: int) -> dict:
                 "callback_data": f"chatpay:30:{session_id}",
             }],
             [{
-                "text": "♾️ Unlimited for This Match — 40 Stars",
+                "text": "♾️ Unlimited for This Chat — 40 Stars",
                 "callback_data": f"chatpay:unlimited:{session_id}",
             }],
         ]
@@ -626,6 +626,7 @@ async def notify_expiring_sessions(db):
                WHERE is_active=1 AND is_premium_chat=0
                  AND expires_at > datetime('now')
                  AND expires_at <= datetime('now','+1 minute')
+                 AND COALESCE(random_letter_id,0)=0
                  AND extension_notified=0"""
         ).fetchall()
         for session_id, tg1, tg2 in sessions:

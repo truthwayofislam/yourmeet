@@ -48,13 +48,13 @@ STAR_PRODUCTS = {
     },
     "chat_extend_30m": {
         "stars": 15,
-        "title": "Extend Matched Chat — 30 Minutes",
-        "desc": "Add 30 minutes to your shared chat with this match",
+        "title": "Extend Chat — 30 Minutes",
+        "desc": "Add 30 minutes to this shared chat",
     },
     "chat_unlimited": {
         "stars": 40,
-        "title": "Unlimited Chat With This Match",
-        "desc": "Unlock unlimited chat time for this match",
+        "title": "Unlimited Chat",
+        "desc": "Unlock unlimited time for this shared chat",
     },
 }
 
@@ -118,6 +118,29 @@ def normalize_legacy_premium_payment(
     return f"{product}:{purchase_id}"
 
 
+def _random_letter_chat_exists(db, session_id, user1_id, user2_id):
+    return bool(db.execute(
+        """SELECT 1
+           FROM chat_sessions cs
+           JOIN random_letters rl ON rl.id=cs.random_letter_id
+           WHERE cs.id=? AND cs.random_letter_id>0
+             AND rl.status='sent'
+             AND ((rl.sender_id=? AND rl.recipient_id=?)
+               OR (rl.sender_id=? AND rl.recipient_id=?))
+             AND NOT EXISTS (
+                 SELECT 1 FROM user_blocks
+                 WHERE (blocker_id=cs.user1_id AND blocked_id=cs.user2_id)
+                    OR (blocker_id=cs.user2_id AND blocked_id=cs.user1_id)
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM reports
+                 WHERE (reporter_id=cs.user1_id AND reported_id=cs.user2_id)
+                    OR (reporter_id=cs.user2_id AND reported_id=cs.user1_id)
+             )""",
+        (session_id, user1_id, user2_id, user2_id, user1_id),
+    ).fetchone())
+
+
 def _target_is_available(db, user_id, product, target_id, target_event_id=""):
     if product in ("chat_extend_30m", "chat_unlimited"):
         if not target_id:
@@ -138,7 +161,9 @@ def _target_is_available(db, user_id, product, target_id, target_event_id=""):
                WHERE (user1_id=? AND user2_id=?) OR (user1_id=? AND user2_id=?)""",
             (session[0], session[1], session[1], session[0]),
         ).fetchone()
-        return bool(match)
+        if match:
+            return True
+        return bool(_random_letter_chat_exists(db, target_id, session[0], session[1]))
 
     if product in ("reveal_like", "icebreaker", "rewind_last") and not target_id:
         return False
@@ -382,7 +407,9 @@ def activate_chat_purchase(purchase, db):
            WHERE (user1_id=? AND user2_id=?) OR (user1_id=? AND user2_id=?)""",
         (session[0], session[1], session[1], session[0]),
     ).fetchone()
-    if not matched:
+    if not matched and not _random_letter_chat_exists(
+        db, session_id, session[0], session[1]
+    ):
         return False, None
     purchase["chat_members"] = (session[2], session[3])
 

@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from matching import parse_preferences
 from product import APP_NAME
+from bot_commands import MAIN_BOT_COMMANDS
 
 load_dotenv()
 
@@ -92,29 +93,7 @@ async def lifespan(app: FastAPI):
         )
         # Register the command menu so Telegram shows commands in autocomplete.
         try:
-            from telegram import BotCommand
-            await bot_app.bot.set_my_commands([
-                BotCommand("start", "Create or update profile"),
-                BotCommand("cancel", "Cancel profile setup"),
-                BotCommand("browse", "Browse & swipe profiles"),
-                BotCommand("matches", "See your matches"),
-                BotCommand("profile", "View your profile"),
-                BotCommand("stats", "Your activity stats"),
-                BotCommand("premium", "Upgrade to Premium"),
-                BotCommand("likes", "See your likes"),
-                BotCommand("mystery", "Mystery Mode (Premium)"),
-                BotCommand("share", "Invite friends"),
-                BotCommand("language", "Change language"),
-                BotCommand("boost", "Boost with Stars or Premium"),
-                BotCommand("block", "Block a user"),
-                BotCommand("filters", "Set age/distance filters"),
-                BotCommand("engagement", "Manage optional AI prompts"),
-                BotCommand("editprofile", "Edit your profile"),
-                BotCommand("delete", "Delete your account"),
-                BotCommand("confirmdelete", "Confirm account deletion"),
-                BotCommand("about", "About Vibely"),
-                BotCommand("help", "Show all commands"),
-            ])
+            await bot_app.bot.set_my_commands(list(MAIN_BOT_COMMANDS))
         except Exception as e:
             get_error_logger().error(
                 "main bot command menu setup failed error_type=%s",
